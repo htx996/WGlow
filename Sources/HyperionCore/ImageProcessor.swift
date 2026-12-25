@@ -99,6 +99,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
 public final class ImageProcessor: @unchecked Sendable {
     private var bgraScratch: [UInt8] = []
     private var rgbScratch: [UInt8] = []
+    private var cropScratch: [UInt8] = []
     private let borderProcessor = BlackBorderProcessor()
     private var borderFrameCounter: Int = 0
     private var lastMeasuredBorder: DetectedBorder = .zero
@@ -125,21 +126,48 @@ public final class ImageProcessor: @unchecked Sendable {
         guard width > 4, height > 4 else { return .zero }
 
         let shouldScan = (borderFrameCounter % 4 == 0)
+        if !shouldScan {
+            borderFrameCounter = (borderFrameCounter &+ 1)
+            return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            borderFrameCounter = (borderFrameCounter &+ 1)
+            return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        return detectActiveBorder(baseAddress: base, width: width, height: height, bytesPerRow: rowBytes, config: config)
+    }
+
+    /// 供已锁定 `CVPixelBuffer` 的调用方复用同一把 Lock（避免同一帧重复 Lock/Unlock）。
+    public func detectActiveBorder(
+        baseAddress: UnsafeRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        config: CaptureConfig
+    ) -> DetectedBorder {
+        guard config.blackBorder.enabled else {
+            if borderFrameCounter != 0 || !lastMeasuredBorder.isZero {
+                resetBorderState()
+            }
+            return .zero
+        }
+        guard width > 4, height > 4 else { return .zero }
+
+        let shouldScan = (borderFrameCounter % 4 == 0)
         borderFrameCounter = (borderFrameCounter &+ 1)
 
         if shouldScan {
-            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                lastMeasuredBorder = Self.detectBlackBorderBGRA(
-                    baseAddress: base,
-                    width: width,
-                    height: height,
-                    bytesPerRow: rowBytes,
-                    config: config.blackBorder
-                )
-            }
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            lastMeasuredBorder = Self.detectBlackBorderBGRA(
+                baseAddress: baseAddress,
+                width: width,
+                height: height,
+                bytesPerRow: bytesPerRow,
+                config: config.blackBorder
+            )
         }
         return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
     }
@@ -340,17 +368,22 @@ public final class ImageProcessor: @unchecked Sendable {
                 let innerW = dstWidth - activeBorder.left - activeBorder.right
                 let innerH = dstHeight - activeBorder.top - activeBorder.bottom
                 if innerW >= max(8, dstWidth / 4), innerH >= max(8, dstHeight / 4) {
-                    var cropped = [UInt8](repeating: 0, count: innerW * innerH * 3)
-                    for y in 0..<innerH {
-                        let srcRowStart = ((y + activeBorder.top) * dstWidth + activeBorder.left) * 3
-                        let dstRowStart = y * innerW * 3
-                        cropped.replaceSubrange(
-                            dstRowStart..<(dstRowStart + innerW * 3),
-                            with: rgbScratch[srcRowStart..<(srcRowStart + innerW * 3)]
-                        )
+                    let rowLen = innerW * 3
+                    let totalBytes = rowLen * innerH
+                    if cropScratch.count != totalBytes {
+                        cropScratch = [UInt8](repeating: 0, count: totalBytes)
+                    }
+                    cropScratch.withUnsafeMutableBytes { dstRaw in
+                        rgbScratch.withUnsafeBytes { srcRaw in
+                            guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                            for y in 0..<innerH {
+                                let srcOff = ((y + activeBorder.top) * dstWidth + activeBorder.left) * 3
+                                memcpy(dstBase.advanced(by: y * rowLen), srcBase.advanced(by: srcOff), rowLen)
+                            }
+                        }
                     }
                     return ProcessedFrame(
-                        rgbData: Data(cropped),
+                        rgbData: Data(cropScratch),
                         width: innerW,
                         height: innerH,
                         detectedBorder: activeBorder

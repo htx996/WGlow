@@ -48,7 +48,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     private var hasRegisteredReconfig = false
 
     public init(label: String = "com.hyperionswift.capture") {
-        self.captureQueue = DispatchQueue(label: label, qos: .userInteractive)
+        self.captureQueue = DispatchQueue(label: label, qos: .userInitiated)
         super.init()
         registerDisplayReconfigurationCallback()
     }
@@ -155,11 +155,22 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete {
-            return
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+           CFArrayGetCount(attachments) > 0,
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0) {
+            let dict = unsafeBitCast(rawDict, to: CFDictionary.self)
+            let statusKey = SCStreamFrameInfo.status.rawValue as CFString
+            if let rawVal = CFDictionaryGetValue(dict, Unmanaged.passUnretained(statusKey).toOpaque()) {
+                let cfVal = Unmanaged<CFTypeRef>.fromOpaque(rawVal).takeUnretainedValue()
+                if CFGetTypeID(cfVal) == CFNumberGetTypeID() {
+                    var statusRaw: Int = 0
+                    if CFNumberGetValue(unsafeBitCast(cfVal, to: CFNumber.self), .nsIntegerType, &statusRaw),
+                       let status = SCFrameStatus(rawValue: statusRaw),
+                       status != .complete {
+                        return
+                    }
+                }
+            }
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         onFrame?(pixelBuffer)

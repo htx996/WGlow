@@ -60,31 +60,47 @@ public final class SmoothingEngine: @unchecked Sendable {
     private var current: [Double] = []
     private var target: [Double] = []
     private var lastUpdateTime: TimeInterval?
+    private var converged = false
+    private var legacyOutputScratch: [UInt8] = []
 
     public init() {}
 
     public func reset() {
         current.removeAll(keepingCapacity: true)
         target.removeAll(keepingCapacity: true)
+        legacyOutputScratch.removeAll(keepingCapacity: true)
         lastUpdateTime = nil
+        converged = false
     }
 
     public func setTarget(_ rgbBytes: [UInt8]) {
         if target.count != rgbBytes.count {
             target = rgbBytes.map(Double.init)
             current = target
+            converged = false
             return
         }
+        var changed = false
         for i in 0..<rgbBytes.count {
-            target[i] = Double(rgbBytes[i])
+            let v = Double(rgbBytes[i])
+            if target[i] != v {
+                target[i] = v
+                changed = true
+            }
+        }
+        if changed {
+            converged = false
         }
     }
 
-    /// 推进一个时间步长，返回当前平滑后的 RGB 字节数组；若尚未设置目标则返回 nil。
-    public func step(now: TimeInterval, config: SmoothingConfig) -> [UInt8]? {
-        guard !target.isEmpty else { return nil }
+    /// 零分配推进一个时间步长：写入复用的 `out` 缓冲，并返回 `(hasData, didChange)`。
+    /// 若已完全收敛到目标值则 `didChange == false`，便于上层跳过重复 UDP 发包。
+    @discardableResult
+    public func step(now: TimeInterval, config: SmoothingConfig, into out: inout [UInt8]) -> (hasData: Bool, didChange: Bool) {
+        guard !target.isEmpty else { return (false, false) }
         if current.count != target.count {
             current = target
+            converged = false
         }
 
         let dt: Double
@@ -95,28 +111,59 @@ public final class SmoothingEngine: @unchecked Sendable {
         }
         lastUpdateTime = now
 
+        if converged && out.count == target.count {
+            return (true, false)
+        }
+
+        if out.count != target.count {
+            out = [UInt8](repeating: 0, count: target.count)
+        }
+
         let minVal = Double(config.minOutputValue)
-        var output = [UInt8](repeating: 0, count: target.count)
+        var didChange = false
 
         if !config.enabled || config.timeMs <= 1.0 || dt == 0.0 {
             for i in 0..<target.count {
                 current[i] = target[i]
                 let v = target[i] < minVal ? 0.0 : target[i]
-                output[i] = UInt8(max(0, min(255, v.rounded())))
+                let byte = UInt8(max(0, min(255, v.rounded())))
+                if out[i] != byte {
+                    out[i] = byte
+                    didChange = true
+                }
             }
-            return output
+            converged = true
+            return (true, didChange)
         }
 
         // 时间常数 tau = timeMs / 1000.0；alpha = 1 - exp(-dt / tau)
         let tau = max(0.01, config.timeMs / 1000.0)
         let alpha = 1.0 - exp(-dt / tau)
+        var maxRemaining = 0.0
 
         for i in 0..<target.count {
             let next = current[i] + (target[i] - current[i]) * alpha
-            current[i] = next
-            let v = next < minVal ? 0.0 : next
-            output[i] = UInt8(max(0, min(255, v.rounded())))
+            let diff = abs(target[i] - next)
+            if diff < 0.25 {
+                current[i] = target[i]
+            } else {
+                current[i] = next
+                if diff > maxRemaining { maxRemaining = diff }
+            }
+            let v = current[i] < minVal ? 0.0 : current[i]
+            let byte = UInt8(max(0, min(255, v.rounded())))
+            if out[i] != byte {
+                out[i] = byte
+                didChange = true
+            }
         }
-        return output
+        converged = (maxRemaining == 0.0)
+        return (true, didChange)
+    }
+
+    /// 推进一个时间步长，返回当前平滑后的 RGB 字节数组；若尚未设置目标则返回 nil。
+    public func step(now: TimeInterval, config: SmoothingConfig) -> [UInt8]? {
+        let (hasData, _) = step(now: now, config: config, into: &legacyOutputScratch)
+        return hasData ? legacyOutputScratch : nil
     }
 }

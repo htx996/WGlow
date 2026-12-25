@@ -8,6 +8,42 @@ public enum WLEDDDPProtocol {
     public static let headerSize = 10
     public static let maxPayloadBytes = 1440 // 480 * 3
 
+    /// 将单个 DDP 分片原地写入预分配 `packet` 缓冲，避免每帧堆分配。
+    public static func writePacket(
+        rgbBytes: [UInt8],
+        offset: Int,
+        length: Int,
+        sequence: UInt8,
+        isLast: Bool,
+        into packet: inout Data
+    ) {
+        let totalSize = headerSize + length
+        if packet.count != totalSize {
+            packet = Data(count: totalSize)
+        }
+        let seq: UInt8 = sequence & 0x0F
+        let flags: UInt8 = isLast ? 0x41 : 0x40
+        let off = UInt32(offset)
+        let len = UInt16(length)
+        packet.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = flags
+            dst[1] = seq
+            dst[2] = 0x0B // DDP_TYPE_RGB24
+            dst[3] = 0x01
+            dst[4] = UInt8((off >> 24) & 0xFF)
+            dst[5] = UInt8((off >> 16) & 0xFF)
+            dst[6] = UInt8((off >> 8) & 0xFF)
+            dst[7] = UInt8(off & 0xFF)
+            dst[8] = UInt8((len >> 8) & 0xFF)
+            dst[9] = UInt8(len & 0xFF)
+            rgbBytes.withUnsafeBytes { srcRaw in
+                guard let src = srcRaw.baseAddress else { return }
+                memcpy(dst.advanced(by: headerSize), src.advanced(by: offset), length)
+            }
+        }
+    }
+
     /// 将 RGB 字节数组按 DDP 分片打包。
     public static func buildPackets(rgbBytes: [UInt8], sequence: UInt8 = 0) -> [Data] {
         guard !rgbBytes.isEmpty else { return [] }
@@ -19,22 +55,8 @@ public enum WLEDDDPProtocol {
         while offset < total {
             let chunkLen = min(maxPayloadBytes, total - offset)
             let isLast = (offset + chunkLen) >= total
-            let flags: UInt8 = isLast ? 0x41 : 0x40 // Ver 1 + PUSH on last packet
-
-            var packet = Data(capacity: headerSize + chunkLen)
-            packet.append(flags)
-            packet.append(seq)
-            packet.append(0x0B) // DDP_TYPE_RGB24 (8-bit RGB, 3 bytes/pixel; required by WLED 0.16+)
-            packet.append(0x01) // Destination ID = default output
-            let off = UInt32(offset)
-            packet.append(UInt8((off >> 24) & 0xFF))
-            packet.append(UInt8((off >> 16) & 0xFF))
-            packet.append(UInt8((off >> 8) & 0xFF))
-            packet.append(UInt8(off & 0xFF))
-            let len = UInt16(chunkLen)
-            packet.append(UInt8((len >> 8) & 0xFF))
-            packet.append(UInt8(len & 0xFF))
-            packet.append(contentsOf: rgbBytes[offset..<(offset + chunkLen)])
+            var packet = Data()
+            writePacket(rgbBytes: rgbBytes, offset: offset, length: chunkLen, sequence: seq, isLast: isLast, into: &packet)
             packets.append(packet)
             offset += chunkLen
         }
@@ -363,6 +385,32 @@ public enum WLEDDDPProtocol {
         lut: ColorLUT,
         into out: inout [UInt8]
     ) {
+        var scratch = [(UInt8, UInt8, UInt8)]()
+        sampleEdgeLEDsBGRA(
+            baseAddress: baseAddress,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            bytesPerRow: bytesPerRow,
+            border: border,
+            layout: layout,
+            lut: lut,
+            scratch: &scratch,
+            into: &out
+        )
+    }
+
+    /// 复用 `scratch` 临时数组的零拷贝直采重载（热路径零堆分配）。
+    public static func sampleEdgeLEDsBGRA(
+        baseAddress: UnsafeRawPointer,
+        srcWidth: Int,
+        srcHeight: Int,
+        bytesPerRow: Int,
+        border: DetectedBorder,
+        layout: WLEDLayoutConfig,
+        lut: ColorLUT,
+        scratch baseOrdered: inout [(UInt8, UInt8, UInt8)],
+        into out: inout [UInt8]
+    ) {
         let validBorder = !border.isZero
             && (srcWidth - border.left - border.right) >= max(8, srcWidth / 4)
             && (srcHeight - border.top - border.bottom) >= max(8, srcHeight / 4)
@@ -419,8 +467,10 @@ public enum WLEDDDPProtocol {
             return
         }
 
-        var baseOrdered = [(UInt8, UInt8, UInt8)]()
-        baseOrdered.reserveCapacity(total)
+        baseOrdered.removeAll(keepingCapacity: true)
+        if baseOrdered.capacity < total {
+            baseOrdered.reserveCapacity(total)
+        }
 
         func appendTop(leftToRight: Bool) {
             for i in 0..<topN {
@@ -479,7 +529,7 @@ public enum WLEDDDPProtocol {
         if out.count != outputByteCount {
             out = [UInt8](repeating: 0, count: outputByteCount)
         } else {
-            out.withUnsafeMutableBytes { memset($0.baseAddress!, 0, outputByteCount) }
+            _ = out.withUnsafeMutableBytes { memset($0.baseAddress!, 0, outputByteCount) }
         }
 
         let outputCount = layout.outputLEDCount
@@ -630,12 +680,44 @@ public enum WLEDDDPProtocol {
     }
 }
 
+/// 静止帧去重与保活闸门：避免桌面无变化时持续发送重复 UDP 包，同时按固定间隔发送保活防止 WLED live timeout。
+public struct DDPFrameGate: Sendable {
+    public let keepAliveInterval: TimeInterval
+    private var lastSentRGB: [UInt8] = []
+    private var lastSentTime: TimeInterval = -.infinity
+
+    public init(keepAliveInterval: TimeInterval = 1.2) {
+        self.keepAliveInterval = keepAliveInterval
+    }
+
+    public mutating func reset() {
+        lastSentRGB.removeAll(keepingCapacity: true)
+        lastSentTime = -.infinity
+    }
+
+    public mutating func shouldSend(_ rgbBytes: [UInt8], now: TimeInterval) -> Bool {
+        if rgbBytes != lastSentRGB || (now - lastSentTime) >= keepAliveInterval {
+            if lastSentRGB.count != rgbBytes.count {
+                lastSentRGB = rgbBytes
+            } else {
+                for i in 0..<rgbBytes.count {
+                    lastSentRGB[i] = rgbBytes[i]
+                }
+            }
+            lastSentTime = now
+            return true
+        }
+        return false
+    }
+}
+
 /// WLED 直连 DDP UDP 客户端。
 /// 特性：
-/// - 预计算 256 项 RGB 校色 LUT（零运行时 pow）
-/// - 独立固定频率平滑输出定时器（低抓屏 FPS 也能输出 45–60 Hz 丝滑渐变）
+/// - 预计算 256 项 RGB 校色 LUT（零运行时 pow，仅校色参数变化时重建）
+/// - 独立固定频率平滑输出定时器（收敛后停止重复发包，仅周期保活）
+/// - 复用采样/平滑/DDP 封包缓冲，零热路径堆分配
 public final class WLEDDirectClient: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.hyperionswift.wled", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "com.hyperionswift.wled", qos: .userInitiated)
     private let smoothingEngine = SmoothingEngine()
 
     private var connection: NWConnection?
@@ -648,10 +730,24 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var sequence: UInt8 = 1
     private var isRunning = false
     private var pausedForOverride = false
+
+    // 采集线程参数快照与复用缓冲（彻底避免跨线程竞态与每帧堆分配）
     private let paramLock = NSLock()
     private var snapshotLayout = WLEDLayoutConfig()
     private var snapshotLUT = ColorLUT(calibration: ColorCalibrationConfig())
     private var snapshotSmoothingEnabled = false
+    private var snapshotActive = false
+
+    private let captureSampleLock = NSLock()
+    private var captureBaseScratch: [(UInt8, UInt8, UInt8)] = []
+    private var captureRGBScratch: [UInt8] = []
+    private var pendingRGB: [UInt8] = []
+    private var hasPendingRGB = false
+    private var drainScheduled = false
+    private var consumeRGBScratch: [UInt8] = []
+    private var smoothOutScratch: [UInt8] = []
+    private var packetScratch = Data()
+    private var frameGate = DDPFrameGate(keepAliveInterval: 1.2)
 
     public var onStatusChanged: ((ConnectionStatus) -> Void)?
     public var onFrameSent: (() -> Void)?
@@ -669,13 +765,17 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.calibration = calibration
             self.smoothingConfig = smoothing
             self.lut = ColorLUT(calibration: calibration)
+            self.isRunning = true
+            self.pausedForOverride = false
+            self.frameGate.reset()
             self.paramLock.withLock {
                 self.snapshotLayout = server.layout
                 self.snapshotLUT = self.lut
                 self.snapshotSmoothingEnabled = smoothing.enabled
+                self.snapshotActive = true
+                self.hasPendingRGB = false
+                self.drainScheduled = false
             }
-            self.isRunning = true
-            self.pausedForOverride = false
             self.smoothingEngine.reset()
 
             self.stopTimer()
@@ -718,13 +818,19 @@ public final class WLEDDirectClient: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.serverConfig?.layout = layout
-            self.calibration = calibration
-            self.lut = ColorLUT(calibration: calibration)
+            let calibrationChanged = (calibration != self.calibration)
+            if calibrationChanged {
+                self.calibration = calibration
+                self.lut = ColorLUT(calibration: calibration)
+            }
             self.paramLock.withLock {
                 self.snapshotLayout = layout
-                self.snapshotLUT = self.lut
+                if calibrationChanged {
+                    self.snapshotLUT = self.lut
+                }
                 self.snapshotSmoothingEnabled = smoothing.enabled
             }
+            self.frameGate.reset()
 
             let freqChanged = abs(self.smoothingConfig.updateFrequencyHz - smoothing.updateFrequencyHz) > 0.5
             let enabledChanged = self.smoothingConfig.enabled != smoothing.enabled
@@ -742,7 +848,17 @@ public final class WLEDDirectClient: @unchecked Sendable {
     /// 暂停/恢复发送 DDP 实时包（用于查看 WLED 内置特效时避免覆盖）。
     public func setPaused(_ paused: Bool) {
         queue.async { [weak self] in
-            self?.pausedForOverride = paused
+            guard let self else { return }
+            self.pausedForOverride = paused
+            if !paused {
+                self.frameGate.reset()
+            }
+            self.paramLock.withLock {
+                self.snapshotActive = self.isRunning && !paused
+                if paused {
+                    self.hasPendingRGB = false
+                }
+            }
         }
     }
 
@@ -859,7 +975,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
     public func sendRawPattern(_ rgbBytes: [UInt8]) {
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
-            self.sendRGB(rgbBytes)
+            self.frameGate.reset()
+            self.sendRGB(rgbBytes, force: true)
         }
     }
 
@@ -868,6 +985,12 @@ public final class WLEDDirectClient: @unchecked Sendable {
             guard let self else { return }
             self.isRunning = false
             self.pausedForOverride = false
+            self.frameGate.reset()
+            self.paramLock.withLock {
+                self.snapshotActive = false
+                self.hasPendingRGB = false
+                self.drainScheduled = false
+            }
             self.stopTimer()
             self.connection?.cancel()
             self.connection = nil
@@ -876,44 +999,89 @@ public final class WLEDDirectClient: @unchecked Sendable {
         }
     }
 
+    /// 直接对已锁定的 `32BGRA` 像素内存做零拷贝采样（免重复 Lock/Unlock 与堆分配）。
+    public func submitLockedBGRABuffer(
+        baseAddress: UnsafeRawPointer,
+        srcWidth: Int,
+        srcHeight: Int,
+        bytesPerRow: Int,
+        border: DetectedBorder
+    ) {
+        let (active, layout, lut) = paramLock.withLock {
+            (snapshotActive, snapshotLayout, snapshotLUT)
+        }
+        guard active, srcWidth > 0, srcHeight > 0 else { return }
+
+        captureSampleLock.lock()
+        WLEDDDPProtocol.sampleEdgeLEDsBGRA(
+            baseAddress: baseAddress,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            bytesPerRow: bytesPerRow,
+            border: border,
+            layout: layout,
+            lut: lut,
+            scratch: &captureBaseScratch,
+            into: &captureRGBScratch
+        )
+        let isEmpty = captureRGBScratch.isEmpty
+        var shouldDispatch = false
+        if !isEmpty {
+            shouldDispatch = paramLock.withLock { () -> Bool in
+                guard snapshotActive else { return false }
+                swap(&pendingRGB, &captureRGBScratch)
+                hasPendingRGB = true
+                if !drainScheduled {
+                    drainScheduled = true
+                    return true
+                }
+                return false
+            }
+        }
+        captureSampleLock.unlock()
+
+        if shouldDispatch {
+            queue.async { [weak self] in
+                self?.drainPendingFrame()
+            }
+        }
+    }
+
     /// 直接在采集线程对 `CVPixelBuffer` (`32BGRA`) 做零拷贝边缘采样，跳过整图 RGB 转换与堆拷贝。
     public func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer, border: DetectedBorder) {
-        let (layout, lut, useSmoothing) = paramLock.withLock {
-            (snapshotLayout, snapshotLUT, snapshotSmoothingEnabled)
-        }
-        guard isRunning, !pausedForOverride else { return }
+        let active = paramLock.withLock { snapshotActive }
+        guard active else { return }
 
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 0, srcH > 0 else { return }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
-            return
-        }
-        let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        var sampled = [UInt8]()
-        WLEDDDPProtocol.sampleEdgeLEDsBGRA(
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        submitLockedBGRABuffer(
             baseAddress: base,
             srcWidth: srcW,
             srcHeight: srcH,
-            bytesPerRow: rowBytes,
-            border: border,
-            layout: layout,
-            lut: lut,
-            into: &sampled
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+            border: border
         )
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+    }
 
-        guard !sampled.isEmpty else { return }
-        queue.async { [weak self] in
-            guard let self, self.isRunning, !self.pausedForOverride else { return }
-            if useSmoothing {
-                self.smoothingEngine.setTarget(sampled)
-            } else {
-                self.sendRGB(sampled)
-            }
+    private func drainPendingFrame() {
+        let gotFrame = paramLock.withLock { () -> Bool in
+            drainScheduled = false
+            guard hasPendingRGB else { return false }
+            swap(&consumeRGBScratch, &pendingRGB)
+            hasPendingRGB = false
+            return true
+        }
+        guard gotFrame, isRunning, !pausedForOverride, !consumeRGBScratch.isEmpty else { return }
+
+        if smoothingConfig.enabled {
+            smoothingEngine.setTarget(consumeRGBScratch)
+        } else {
+            sendRGB(consumeRGBScratch, force: false)
         }
     }
 
@@ -934,8 +1102,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             if self.smoothingConfig.enabled {
                 self.smoothingEngine.setTarget(sampled)
             } else {
-                // 无平滑模式下直接立即发送
-                self.sendRGB(sampled)
+                self.sendRGB(sampled, force: false)
             }
         }
     }
@@ -948,10 +1115,18 @@ public final class WLEDDirectClient: @unchecked Sendable {
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.pausedForOverride else { return }
-            guard let smoothed = self.smoothingEngine.step(now: ProcessInfo.processInfo.systemUptime, config: self.smoothingConfig) else {
-                return
+            let (hasData, didChange) = self.smoothingEngine.step(
+                now: ProcessInfo.processInfo.systemUptime,
+                config: self.smoothingConfig,
+                into: &self.smoothOutScratch
+            )
+            guard hasData else { return }
+            if didChange {
+                self.sendRGB(self.smoothOutScratch, force: true)
+            } else {
+                // 已收敛：仅在达到保活间隔时发包
+                self.sendRGB(self.smoothOutScratch, force: false)
             }
-            self.sendRGB(smoothed)
         }
         outputTimer = timer
         timer.resume()
@@ -962,12 +1137,39 @@ public final class WLEDDirectClient: @unchecked Sendable {
         outputTimer = nil
     }
 
-    private func sendRGB(_ rgbBytes: [UInt8]) {
-        guard let conn = connection, conn.state == .ready else { return }
-        let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: sequence)
+    private func sendRGB(_ rgbBytes: [UInt8], force: Bool) {
+        guard let conn = connection, conn.state == .ready, !rgbBytes.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force {
+            guard frameGate.shouldSend(rgbBytes, now: now) else { return }
+        } else {
+            _ = frameGate.shouldSend(rgbBytes, now: now)
+        }
+
+        let seq: UInt8 = sequence
         sequence = (sequence &+ 1) & 0x0F
         if sequence == 0 { sequence = 1 }
 
+        let total = rgbBytes.count
+        if total <= WLEDDDPProtocol.maxPayloadBytes {
+            // 常见 <= 480 颗灯珠：单包原地覆写复用 `packetScratch`，零堆分配
+            WLEDDDPProtocol.writePacket(
+                rgbBytes: rgbBytes,
+                offset: 0,
+                length: total,
+                sequence: seq,
+                isLast: true,
+                into: &packetScratch
+            )
+            conn.send(content: packetScratch, completion: .contentProcessed { [weak self] error in
+                if error == nil {
+                    self?.onFrameSent?()
+                }
+            })
+            return
+        }
+
+        let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq)
         for (idx, packet) in packets.enumerated() {
             let isLast = idx == packets.count - 1
             conn.send(content: packet, completion: .contentProcessed { [weak self] error in

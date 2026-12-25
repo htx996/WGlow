@@ -414,6 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isShuttingDown else { return .terminateLater }
         isShuttingDown = true
+        controller.flushConfigSave()
 
         Task { @MainActor in
             let done = Task {

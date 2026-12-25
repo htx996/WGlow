@@ -781,4 +781,35 @@ struct HyperionCoreTests {
             _ = try AppConfig.importJSONData(Data("not json".utf8))
         }
     }
+
+    @Test("DDPFrameGate suppresses duplicate static frames and emits periodic keepalive")
+    func ddpFrameGateAndPacketReuse() {
+        var gate = DDPFrameGate(keepAliveInterval: 1.2)
+        let frameA: [UInt8] = [10, 20, 30, 40, 50, 60]
+        let frameB: [UInt8] = [11, 20, 30, 40, 50, 60]
+
+        #expect(gate.shouldSend(frameA, now: 10.0) == true)
+        #expect(gate.shouldSend(frameA, now: 10.1) == false)
+        #expect(gate.shouldSend(frameA, now: 11.19) == false)
+        #expect(gate.shouldSend(frameA, now: 11.21) == true) // keepalive fired
+        #expect(gate.shouldSend(frameB, now: 11.25) == true) // content changed
+        gate.reset()
+        #expect(gate.shouldSend(frameB, now: 11.3) == true) // reset forces resend
+
+        // Reusable writePacket matches buildPackets byte-for-byte
+        let built = WLEDDDPProtocol.buildPackets(rgbBytes: frameA, sequence: 7)
+        var reused = Data()
+        WLEDDDPProtocol.writePacket(rgbBytes: frameA, offset: 0, length: frameA.count, sequence: 7, isLast: true, into: &reused)
+        #expect(built.count == 1 && reused == built[0])
+
+        // SmoothingEngine inout convergence reports didChange=false once settled
+        let engine = SmoothingEngine()
+        var out = [UInt8]()
+        let cfg = SmoothingConfig(enabled: true, timeMs: 60, updateFrequencyHz: 45, minOutputValue: 0)
+        engine.setTarget([100, 100, 100])
+        let first = engine.step(now: 0.0, config: cfg, into: &out)
+        #expect(first.hasData == true && first.didChange == true && out == [100, 100, 100])
+        let second = engine.step(now: 0.05, config: cfg, into: &out)
+        #expect(second.hasData == true && second.didChange == false)
+    }
 }

@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import CoreVideo
+import Network
 
 public struct InstanceRuntimeState: Equatable, Sendable {
     public var status: ConnectionStatus = .disconnected
@@ -59,6 +60,14 @@ private final class SharedStreamGroup: @unchecked Sendable {
     let imageProcessor: ImageProcessor
     var memberInstanceIDs: [UUID] = []
     var captureConfig: CaptureConfig
+    // 启动采集流后冻结的不可变输出列表，避免采集线程读取 @MainActor runners 字典
+    var wledRunners: [WLEDDirectClient] = []
+    var hyperionRunners: [HyperionFlatBufferClient] = []
+    var needsFullRGB: Bool = false
+
+    private var lastResolutionWidth: Int = 0
+    private var lastResolutionHeight: Int = 0
+    private var cachedResolutionString: String = "-"
 
     init(signature: StreamSignature, captureConfig: CaptureConfig) {
         self.signature = signature
@@ -66,25 +75,137 @@ private final class SharedStreamGroup: @unchecked Sendable {
         self.captureManager = ScreenCaptureManager(label: "com.hyperionswift.capture.\(signature.displayID)")
         self.imageProcessor = ImageProcessor()
     }
+
+    func resolutionString(width: Int, height: Int) -> String {
+        if width != lastResolutionWidth || height != lastResolutionHeight {
+            lastResolutionWidth = width
+            lastResolutionHeight = height
+            cachedResolutionString = "\(width)×\(height)"
+        }
+        return cachedResolutionString
+    }
 }
 
 private final class InstanceOutputRunner: @unchecked Sendable {
     let id: UUID
     let backendKind: OutputBackendKind
-    let wledClient: WLEDDirectClient
-    let flatBufferClient: HyperionFlatBufferClient
+    let wledClient: WLEDDirectClient?
+    let flatBufferClient: HyperionFlatBufferClient?
 
     init(id: UUID, backendKind: OutputBackendKind) {
         self.id = id
         self.backendKind = backendKind
-        self.wledClient = WLEDDirectClient()
-        self.flatBufferClient = HyperionFlatBufferClient()
+        switch backendKind {
+        case .wled:
+            self.wledClient = WLEDDirectClient()
+            self.flatBufferClient = nil
+        case .hyperion:
+            self.wledClient = nil
+            self.flatBufferClient = HyperionFlatBufferClient()
+        }
     }
 
     func stop() {
-        wledClient.stop()
-        flatBufferClient.stop(clearPriority: true)
+        wledClient?.stop()
+        flatBufferClient?.stop(clearPriority: true)
     }
+}
+
+/// 空闲定位时复用单条 UDP 连接与包缓冲，避免每 0.4s 反复创建/销毁 NWConnection。
+private final class PersistentLocatorSender: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.hyperionswift.wled.locator", qos: .userInitiated)
+    private var connection: NWConnection?
+    private var activeHost: String?
+    private var activePort: UInt16?
+    private var pendingRGB: [UInt8]?
+    private var packetScratch = Data()
+    private var sequence: UInt8 = 1
+
+    func send(server: WLEDServerConfig, rgbBytes: [UInt8]) {
+        guard !rgbBytes.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.activeHost != server.host || self.activePort != server.ddpPort || self.connection == nil {
+                self.connection?.cancel()
+                self.connection = nil
+                self.activeHost = server.host
+                self.activePort = server.ddpPort
+                self.pendingRGB = rgbBytes
+
+                guard let port = NWEndpoint.Port(rawValue: server.ddpPort) else { return }
+                let conn = NWConnection(host: NWEndpoint.Host(server.host), port: port, using: .udp)
+                self.connection = conn
+                conn.stateUpdateHandler = { [weak self, weak conn] state in
+                    guard let self, let conn, conn === self.connection else { return }
+                    switch state {
+                    case .ready:
+                        if let pending = self.pendingRGB {
+                            self.pendingRGB = nil
+                            self.transmit(pending, via: conn)
+                        }
+                    case .failed:
+                        conn.cancel()
+                        self.connection = nil
+                        self.activeHost = nil
+                        self.activePort = nil
+                        self.pendingRGB = nil
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: self.queue)
+                return
+            }
+
+            guard let conn = self.connection else { return }
+            if conn.state == .ready {
+                self.pendingRGB = nil
+                self.transmit(rgbBytes, via: conn)
+            } else {
+                self.pendingRGB = rgbBytes
+            }
+        }
+    }
+
+    func close() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.connection?.cancel()
+            self.connection = nil
+            self.activeHost = nil
+            self.activePort = nil
+            self.pendingRGB = nil
+        }
+    }
+
+    private func transmit(_ rgbBytes: [UInt8], via conn: NWConnection) {
+        let seq = sequence
+        sequence = (sequence &+ 1) & 0x0F
+        if sequence == 0 { sequence = 1 }
+
+        if rgbBytes.count <= WLEDDDPProtocol.maxPayloadBytes {
+            WLEDDDPProtocol.writePacket(
+                rgbBytes: rgbBytes,
+                offset: 0,
+                length: rgbBytes.count,
+                sequence: seq,
+                isLast: true,
+                into: &packetScratch
+            )
+            conn.send(content: packetScratch, completion: .idempotent)
+        } else {
+            let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq)
+            for packet in packets {
+                conn.send(content: packet, completion: .idempotent)
+            }
+        }
+    }
+}
+
+private struct PushedWLEDParams: Equatable {
+    let layout: WLEDLayoutConfig
+    let calibration: ColorCalibrationConfig
+    let smoothing: SmoothingConfig
 }
 
 public enum LEDLocatorMode: Equatable, Sendable {
@@ -96,7 +217,7 @@ public enum LEDLocatorMode: Equatable, Sendable {
 public final class AppController: ObservableObject {
     @Published public var config: AppConfig {
         didSet {
-            config.save()
+            scheduleConfigSave()
             pushLiveParametersToRunners()
         }
     }
@@ -166,8 +287,14 @@ public final class AppController: ObservableObject {
     /// 重命名实例弹窗状态
     @Published public var renamingInstanceID: UUID?
     @Published public var renameDraft: String = ""
-    /// 控制 statsTimer 是否推送 @Published 刷新（弹窗和设置窗口都关闭时不浪费 CPU 重绘 UI）
-    public var isUIVisible: Bool = false
+    /// 控制 statsTimer 是否按需运行与推送 @Published 刷新（空闲且无可见窗口时完全停表，零后台唤醒）
+    public var isUIVisible: Bool = false {
+        didSet {
+            if isUIVisible != oldValue {
+                updateStatsTimerState()
+            }
+        }
+    }
     /// 当缺少屏幕录制权限时回调 UI 层弹出引导窗口
     public var onPermissionRequired: (() -> Void)?
 
@@ -179,7 +306,10 @@ public final class AppController: ObservableObject {
     private var locatorTimer: Timer?
     private var locatorPulseOn = false
     private var lastSentLocatorLayout: WLEDLayoutConfig?
+    private let locatorSender = PersistentLocatorSender()
     private var discoveryTask: Task<Void, Never>?
+    private var configSaveWorkItem: DispatchWorkItem?
+    private var lastPushedWLEDParams: [UUID: PushedWLEDParams] = [:]
 
     private let statsLock = NSLock()
     private var capturedCountWindow = 0
@@ -201,7 +331,7 @@ public final class AppController: ObservableObject {
             self.config.selectedInstanceID = self.config.instances.first?.id
         }
         registerSleepWakeNotifications()
-        startStatsTimer()
+        updateStatsTimerState()
 
         Task { [weak self] in
             await self?.refreshDisplays()
@@ -234,6 +364,25 @@ public final class AppController: ObservableObject {
 
     public func state(for id: UUID) -> InstanceRuntimeState {
         runtimeStates[id] ?? InstanceRuntimeState()
+    }
+
+    /// 立即落盘尚未执行的防抖配置保存（应用退出前调用）。
+    public func flushConfigSave() {
+        guard let item = configSaveWorkItem else { return }
+        item.cancel()
+        configSaveWorkItem = nil
+        config.save()
+    }
+
+    private func scheduleConfigSave() {
+        configSaveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.configSaveWorkItem = nil
+            self.config.save()
+        }
+        configSaveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
     // MARK: - Instance CRUD
@@ -334,6 +483,7 @@ public final class AppController: ObservableObject {
         let wasCapturing = isCapturing
         runners[id]?.stop()
         runners.removeValue(forKey: id)
+        lastPushedWLEDParams.removeValue(forKey: id)
         runtimeStates.removeValue(forKey: id)
 
         var nextConfig = config
@@ -554,15 +704,22 @@ public final class AppController: ObservableObject {
             sendCurrentLocatorFrame(togglePulse: false)
         }
         guard isCapturing else { return }
-        for inst in config.instances {
-            guard let runner = runners[inst.id] else { continue }
-            if inst.backendKind == .wled {
-                runner.wledClient.updateLiveParameters(
-                    layout: inst.wled.layout,
-                    calibration: inst.calibration,
-                    smoothing: inst.smoothing
-                )
+        for inst in config.instances where inst.backendKind == .wled {
+            guard let wledClient = runners[inst.id]?.wledClient else { continue }
+            let nextParams = PushedWLEDParams(
+                layout: inst.wled.layout,
+                calibration: inst.calibration,
+                smoothing: inst.smoothing
+            )
+            if lastPushedWLEDParams[inst.id] == nextParams {
+                continue
             }
+            lastPushedWLEDParams[inst.id] = nextParams
+            wledClient.updateLiveParameters(
+                layout: nextParams.layout,
+                calibration: nextParams.calibration,
+                smoothing: nextParams.smoothing
+            )
         }
     }
 
@@ -608,6 +765,7 @@ public final class AppController: ObservableObject {
 
         // 1. 启动各个实例的输出端
         var newRunners: [UUID: InstanceOutputRunner] = [:]
+        var newPushedParams: [UUID: PushedWLEDParams] = [:]
         var groups: [StreamSignature: SharedStreamGroup] = [:]
 
         for inst in enabledInstances {
@@ -620,32 +778,41 @@ public final class AppController: ObservableObject {
 
             switch inst.backendKind {
             case .wled:
-                runner.wledClient.onStatusChanged = { [weak self] status in
-                    Task { @MainActor in
-                        self?.updateRuntime(id: inst.id) { $0.status = status }
+                if let wledClient = runner.wledClient {
+                    wledClient.onStatusChanged = { [weak self] status in
+                        Task { @MainActor in
+                            self?.updateRuntime(id: inst.id) { $0.status = status }
+                        }
                     }
+                    wledClient.onFrameSent = { [weak self] in
+                        self?.recordSentFrame(id: inst.id)
+                    }
+                    wledClient.start(
+                        server: inst.wled,
+                        calibration: inst.calibration,
+                        smoothing: inst.smoothing
+                    )
+                    newPushedParams[inst.id] = PushedWLEDParams(
+                        layout: inst.wled.layout,
+                        calibration: inst.calibration,
+                        smoothing: inst.smoothing
+                    )
                 }
-                runner.wledClient.onFrameSent = { [weak self] in
-                    self?.recordSentFrame(id: inst.id)
-                }
-                runner.wledClient.start(
-                    server: inst.wled,
-                    calibration: inst.calibration,
-                    smoothing: inst.smoothing
-                )
             case .hyperion:
-                runner.flatBufferClient.onStatusChanged = { [weak self] status in
-                    Task { @MainActor in
-                        self?.updateRuntime(id: inst.id) { $0.status = status }
+                if let flatBufferClient = runner.flatBufferClient {
+                    flatBufferClient.onStatusChanged = { [weak self] status in
+                        Task { @MainActor in
+                            self?.updateRuntime(id: inst.id) { $0.status = status }
+                        }
                     }
+                    flatBufferClient.onFrameSent = { [weak self] in
+                        self?.recordSentFrame(id: inst.id)
+                    }
+                    flatBufferClient.onFrameDropped = { [weak self] in
+                        self?.recordDroppedFrame(id: inst.id)
+                    }
+                    flatBufferClient.start(config: inst.hyperion)
                 }
-                runner.flatBufferClient.onFrameSent = { [weak self] in
-                    self?.recordSentFrame(id: inst.id)
-                }
-                runner.flatBufferClient.onFrameDropped = { [weak self] in
-                    self?.recordDroppedFrame(id: inst.id)
-                }
-                runner.flatBufferClient.start(config: inst.hyperion)
             }
 
             newRunners[inst.id] = runner
@@ -653,18 +820,29 @@ public final class AppController: ObservableObject {
             // 按采集参数签名分组，共享同一路 SCStream
             let resolvedID = inst.capture.displayID ?? fallbackDisplayID
             let sig = StreamSignature(config: inst.capture, resolvedDisplayID: resolvedID)
+            let group: SharedStreamGroup
             if let existing = groups[sig] {
                 existing.memberInstanceIDs.append(inst.id)
+                group = existing
             } else {
                 var capCfg = inst.capture
                 capCfg.displayID = resolvedID
-                let group = SharedStreamGroup(signature: sig, captureConfig: capCfg)
-                group.memberInstanceIDs = [inst.id]
-                groups[sig] = group
+                let created = SharedStreamGroup(signature: sig, captureConfig: capCfg)
+                created.memberInstanceIDs = [inst.id]
+                groups[sig] = created
+                group = created
+            }
+            if let wledClient = runner.wledClient {
+                group.wledRunners.append(wledClient)
+            }
+            if let flatBufferClient = runner.flatBufferClient {
+                group.hyperionRunners.append(flatBufferClient)
+                group.needsFullRGB = true
             }
         }
 
         self.runners = newRunners
+        self.lastPushedWLEDParams = newPushedParams
         self.streamGroups = groups
 
         // 2. 启动所有去重后的共享采集流
@@ -702,6 +880,7 @@ public final class AppController: ObservableObject {
 
         activeStreamCount = startedAny ? groups.count : 0
         isCapturing = startedAny
+        updateStatsTimerState()
         if !startedAny {
             await stopCapture()
         } else {
@@ -730,6 +909,7 @@ public final class AppController: ObservableObject {
 
         let existingRunners = Array(runners.values)
         runners.removeAll()
+        lastPushedWLEDParams.removeAll()
         for runner in existingRunners {
             runner.stop()
         }
@@ -740,6 +920,7 @@ public final class AppController: ObservableObject {
         for id in runtimeStates.keys {
             runtimeStates[id]?.sentFPS = 0
         }
+        updateStatsTimerState()
     }
 
     /// 仅熄灭并关闭所有已启用 WLED（不修改 isCapturing 以外的保存状态）。
@@ -772,12 +953,25 @@ public final class AppController: ObservableObject {
     }
 
     private func handleFrame(pixelBuffer: CVPixelBuffer, group: SharedStreamGroup, memberIDs: [UUID]) {
-        let needsFullRGB = memberIDs.contains { runners[$0]?.backendKind == .hyperion }
+        if !group.needsFullRGB {
+            // 纯 WLED 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            guard width > 0, height > 0 else { return }
 
-        if !needsFullRGB {
-            // 纯 WLED 模式零拷贝快路径：跳过整图 vImage BGRA→RGB 转换与两轮 Data 拷贝
-            let border = group.imageProcessor.detectActiveBorder(in: pixelBuffer, config: group.captureConfig)
-            let res = "\(CVPixelBufferGetWidth(pixelBuffer))×\(CVPixelBufferGetHeight(pixelBuffer))"
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+            let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
+
+            let border = group.imageProcessor.detectActiveBorder(
+                baseAddress: base,
+                width: width,
+                height: height,
+                bytesPerRow: rowBytes,
+                config: group.captureConfig
+            )
+            let res = group.resolutionString(width: width, height: height)
             statsLock.withLock {
                 capturedCountWindow += 1
                 for id in memberIDs {
@@ -785,8 +979,14 @@ public final class AppController: ObservableObject {
                     latestBorderByInstance[id] = border
                 }
             }
-            for id in memberIDs {
-                runners[id]?.wledClient.submitPixelBuffer(pixelBuffer, border: border)
+            for wledClient in group.wledRunners {
+                wledClient.submitLockedBGRABuffer(
+                    baseAddress: base,
+                    srcWidth: width,
+                    srcHeight: height,
+                    bytesPerRow: rowBytes,
+                    border: border
+                )
             }
             return
         }
@@ -795,7 +995,7 @@ public final class AppController: ObservableObject {
             return
         }
 
-        let res = "\(frame.width)×\(frame.height)"
+        let res = group.resolutionString(width: frame.width, height: frame.height)
         statsLock.withLock {
             capturedCountWindow += 1
             for id in memberIDs {
@@ -804,14 +1004,11 @@ public final class AppController: ObservableObject {
             }
         }
 
-        for id in memberIDs {
-            guard let runner = runners[id] else { continue }
-            switch runner.backendKind {
-            case .wled:
-                runner.wledClient.submitFrame(rgbData: frame.rgbData, width: frame.width, height: frame.height)
-            case .hyperion:
-                runner.flatBufferClient.sendRawImage(rgbData: frame.rgbData, width: frame.width, height: frame.height)
-            }
+        for wledClient in group.wledRunners {
+            wledClient.submitFrame(rgbData: frame.rgbData, width: frame.width, height: frame.height)
+        }
+        for flatBufferClient in group.hyperionRunners {
+            flatBufferClient.sendRawImage(rgbData: frame.rgbData, width: frame.width, height: frame.height)
         }
     }
 
@@ -833,35 +1030,53 @@ public final class AppController: ObservableObject {
         }
     }
 
-    private func startStatsTimer() {
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                let snap = self.statsLock.withLock {
-                    let cap = self.capturedCountWindow
-                    let sent = self.sentCountByInstance
-                    let dropped = self.droppedCountByInstance
-                    let res = self.latestResolutionByInstance
-                    let border = self.latestBorderByInstance
-                    self.capturedCountWindow = 0
-                    self.sentCountByInstance.removeAll(keepingCapacity: true)
-                    return (cap, sent, dropped, res, border)
+    private func updateStatsTimerState() {
+        let shouldRun = isCapturing || isUIVisible
+        if shouldRun {
+            if statsTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.tickStatsTimer()
+                    }
                 }
-
-                // 没有任何可见窗口/弹窗时跳过 @Published 广播，避免后台无效触发 SwiftUI 刷新
-                guard self.isUIVisible else { return }
-
-                self.captureFPS = Double(snap.0)
-                self.hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
-                for inst in self.config.instances {
-                    var rt = self.runtimeStates[inst.id] ?? InstanceRuntimeState()
-                    rt.sentFPS = Double(snap.1[inst.id] ?? 0)
-                    rt.droppedFrames = snap.2[inst.id] ?? 0
-                    if let r = snap.3[inst.id] { rt.resolution = r }
-                    if let b = snap.4[inst.id] { rt.detectedBorder = b }
-                    self.runtimeStates[inst.id] = rt
-                }
+                timer.tolerance = 0.2
+                statsTimer = timer
             }
+        } else {
+            statsTimer?.invalidate()
+            statsTimer = nil
+        }
+    }
+
+    private func tickStatsTimer() {
+        guard isUIVisible else {
+            statsLock.withLock {
+                capturedCountWindow = 0
+                sentCountByInstance.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        let snap = statsLock.withLock {
+            let cap = capturedCountWindow
+            let sent = sentCountByInstance
+            let dropped = droppedCountByInstance
+            let res = latestResolutionByInstance
+            let border = latestBorderByInstance
+            capturedCountWindow = 0
+            sentCountByInstance.removeAll(keepingCapacity: true)
+            return (cap, sent, dropped, res, border)
+        }
+
+        captureFPS = Double(snap.0)
+        hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
+        for inst in config.instances {
+            var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
+            rt.sentFPS = Double(snap.1[inst.id] ?? 0)
+            rt.droppedFrames = snap.2[inst.id] ?? 0
+            if let r = snap.3[inst.id] { rt.resolution = r }
+            if let b = snap.4[inst.id] { rt.detectedBorder = b }
+            runtimeStates[inst.id] = rt
         }
     }
 
@@ -1022,7 +1237,7 @@ public final class AppController: ObservableObject {
 
     public func triggerWLEDEffect(id: UUID, effectID: Int) async {
         guard let inst = config.instances.first(where: { $0.id == id }), inst.backendKind == .wled else { return }
-        runners[id]?.wledClient.setPaused(true)
+        runners[id]?.wledClient?.setPaused(true)
         updateRuntime(id: id) { $0.isPausedForOverride = true }
         do {
             try await wledJSONClient.triggerEffect(effectID: effectID, config: inst.wled)
@@ -1035,7 +1250,7 @@ public final class AppController: ObservableObject {
     public func setSolidColor(id: UUID, r: Int, g: Int, b: Int) async {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
-            runners[id]?.wledClient.setPaused(true)
+            runners[id]?.wledClient?.setPaused(true)
             updateRuntime(id: id) { $0.isPausedForOverride = true }
             do {
                 try await wledJSONClient.setSolidColor(r: r, g: g, b: b, config: inst.wled)
@@ -1064,10 +1279,10 @@ public final class AppController: ObservableObject {
             } catch {
                 updateRuntime(id: id) { $0.lastError = error.localizedDescription }
             }
-            runners[id]?.wledClient.setPaused(false)
+            runners[id]?.wledClient?.setPaused(false)
             updateRuntime(id: id) { $0.isPausedForOverride = false }
         } else {
-            runners[id]?.flatBufferClient.sendClear()
+            runners[id]?.flatBufferClient?.sendClear()
             do {
                 try await hyperionJSONRPCClient.clearPriority(inst.hyperion.priority, config: inst.hyperion)
             } catch {
@@ -1147,7 +1362,7 @@ public final class AppController: ObservableObject {
         locatorMode = mode
         locatorPulseOn = true
         lastSentLocatorLayout = inst.wled.layout
-        runners[id]?.wledClient.setPaused(true)
+        runners[id]?.wledClient?.setPaused(true)
         updateRuntime(id: id) { $0.isPausedForOverride = true }
 
         // 立即发一帧，并每 0.4s 维持一帧防止 WLED live timeout（同时让 #0 起点白灯脉冲）
@@ -1180,10 +1395,10 @@ public final class AppController: ObservableObject {
                 cursorIndex: clamped
             )
         }
-        if let runner = runners[id] {
-            runner.wledClient.sendRawPattern(pattern)
+        if let wledClient = runners[id]?.wledClient {
+            wledClient.sendRawPattern(pattern)
         } else {
-            WLEDDirectClient.sendOneShotPattern(server: cur.wled, rgbBytes: pattern)
+            locatorSender.send(server: cur.wled, rgbBytes: pattern)
         }
     }
 
@@ -1274,11 +1489,12 @@ public final class AppController: ObservableObject {
     public func stopStartLEDLocator() {
         locatorTimer?.invalidate()
         locatorTimer = nil
+        locatorSender.close()
         lastSentLocatorLayout = nil
         cornerWizardError = nil
         if let id = locatingInstanceID {
             locatingInstanceID = nil
-            runners[id]?.wledClient.setPaused(false)
+            runners[id]?.wledClient?.setPaused(false)
             updateRuntime(id: id) { $0.isPausedForOverride = false }
         }
     }
