@@ -251,6 +251,57 @@ struct HyperionCoreTests {
         #expect(border.right == 0)
     }
 
+    @Test("Black border detector matches Hyperion.ng 5% default, subtitle wings, unknown dark hold, and ±1px hysteresis")
+    func blackBorderHyperionCompatibility() {
+        // 1. 默认阈值 13 (≈5%)，能自动识别轻微压缩发灰的电影黑边（如亮度 9-11）
+        let def = BlackBorderConfig()
+        #expect(def.threshold == 13)
+        #expect(def.unknownFrameCount == 600)
+
+        let w = 160
+        let h = 90
+        var movie = [UInt8](repeating: 180, count: w * h * 3)
+        for y in 0..<h where y < 12 || y >= h - 12 {
+            for x in 0..<w {
+                let idx = (y * w + x) * 3
+                movie[idx] = 10
+                movie[idx + 1] = 11
+                movie[idx + 2] = 9
+            }
+        }
+        // 在底部黑边中间绘制亮白字幕（左右 16% 翼部仍为纯黑）
+        for y in (h - 9)..<(h - 3) {
+            for x in 42..<(w - 42) {
+                let idx = (y * w + x) * 3
+                movie[idx] = 245
+                movie[idx + 1] = 245
+                movie[idx + 2] = 245
+            }
+        }
+        let detected = ImageProcessor.detectBlackBorder(rgb: movie, width: w, height: h, config: def)
+        #expect(!detected.isUnknown)
+        #expect(detected.top == 13)    // 12px + 1px blurRemoveCnt
+        #expect(detected.bottom == 13) // 即使有字幕也对称补齐到 12+1
+        #expect(detected.left == 0 && detected.right == 0)
+
+        // 2. 全暗/极暗帧返回 .unknown，防抖器保持当前稳定黑边直到达到 unknownFrameCount
+        let dark = [UInt8](repeating: 3, count: w * h * 3)
+        let darkBorder = ImageProcessor.detectBlackBorder(rgb: dark, width: w, height: h, config: def)
+        #expect(darkBorder.isUnknown)
+
+        let proc = BlackBorderProcessor()
+        let cfg = BlackBorderConfig(enabled: true, threshold: 13, consistentFrameCount: 3, maxInconsistentCount: 1, unknownFrameCount: 2)
+        // ±1px 压缩抖动也应稳定完成确认
+        #expect(proc.update(measured: DetectedBorder(top: 13, bottom: 13), config: cfg) == .zero)
+        #expect(proc.update(measured: DetectedBorder(top: 14, bottom: 13), config: cfg) == .zero)
+        let locked = proc.update(measured: DetectedBorder(top: 13, bottom: 12), config: cfg)
+        #expect(locked == DetectedBorder(top: 13, bottom: 13))
+
+        // 1 帧暗场保持，第 2 帧达到 unknownFrameCount 后才清零
+        #expect(proc.update(measured: .unknown, config: cfg) == locked)
+        #expect(proc.update(measured: .unknown, config: cfg) == .zero)
+    }
+
     // MARK: - WLED DDP & JSON API Tests
 
     @Test("WLED DDP packet chunking for 500 LEDs")
@@ -442,8 +493,8 @@ struct HyperionCoreTests {
                 config: BlackBorderConfig(enabled: true, threshold: 5, blurRemoveCnt: 1, maxBorderRatio: 0.35)
             )
         }
-        #expect(border.top == 3)
-        #expect(border.bottom == 3)
+        #expect(border.top == 4) // 3px 黑边 + 1px blurRemoveCnt 内缩去抗锯齿
+        #expect(border.bottom == 4)
         #expect(border.left == 0)
         #expect(border.right == 0)
 

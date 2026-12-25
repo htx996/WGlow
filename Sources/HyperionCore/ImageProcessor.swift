@@ -7,22 +7,35 @@ public struct DetectedBorder: Equatable, Sendable {
     public var bottom: Int
     public var left: Int
     public var right: Int
+    /// 整帧过暗无法可靠判定黑边（对齐 Hyperion.ng unknown 状态），防抖器应保持上一帧稳定结果。
+    public var isUnknown: Bool
 
-    public init(top: Int = 0, bottom: Int = 0, left: Int = 0, right: Int = 0) {
+    public init(top: Int = 0, bottom: Int = 0, left: Int = 0, right: Int = 0, isUnknown: Bool = false) {
         self.top = top
         self.bottom = bottom
         self.left = left
         self.right = right
+        self.isUnknown = isUnknown
     }
 
     public static let zero = DetectedBorder()
+    public static let unknown = DetectedBorder(isUnknown: true)
 
     public var isZero: Bool {
-        top == 0 && bottom == 0 && left == 0 && right == 0
+        !isUnknown && top == 0 && bottom == 0 && left == 0 && right == 0
+    }
+
+    public func isApproximatelyEqual(to other: DetectedBorder, tolerance: Int = 1) -> Bool {
+        guard !isUnknown, !other.isUnknown else { return isUnknown == other.isUnknown }
+        return abs(top - other.top) <= tolerance
+            && abs(bottom - other.bottom) <= tolerance
+            && abs(left - other.left) <= tolerance
+            && abs(right - other.right) <= tolerance
     }
 
     public var description: String {
-        isZero ? "无黑边" : "上\(top) 下\(bottom) 左\(left) 右\(right)"
+        if isUnknown { return "未知(暗场保持)" }
+        return isZero ? "无黑边" : "上\(top) 下\(bottom) 左\(left) 右\(right)"
     }
 }
 
@@ -33,12 +46,13 @@ public struct ProcessedFrame: Sendable {
     public let detectedBorder: DetectedBorder
 }
 
-/// 带多帧防抖与滞回（Hysteresis）的黑边处理器，避免暗场/切镜时黑边频繁闪烁。
+/// 对齐 Hyperion.ng 的多帧防抖、±1px 滞回与暗场 unknown 保持黑边处理器。
 public final class BlackBorderProcessor: @unchecked Sendable {
     private var activeBorder: DetectedBorder = .zero
     private var candidateBorder: DetectedBorder = .zero
     private var consistentCount: Int = 0
     private var inconsistentCount: Int = 0
+    private var unknownCount: Int = 0
 
     public init() {}
 
@@ -47,6 +61,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
         candidateBorder = .zero
         consistentCount = 0
         inconsistentCount = 0
+        unknownCount = 0
     }
 
     public func update(measured: DetectedBorder, config: BlackBorderConfig) -> DetectedBorder {
@@ -55,22 +70,35 @@ public final class BlackBorderProcessor: @unchecked Sendable {
             return .zero
         }
 
+        if measured.isUnknown {
+            unknownCount += 1
+            consistentCount = 0
+            inconsistentCount = 0
+            candidateBorder = activeBorder
+            if unknownCount >= max(1, config.unknownFrameCount) {
+                activeBorder = .zero
+                candidateBorder = .zero
+            }
+            return activeBorder
+        }
+        unknownCount = 0
+
         let neededConfirm = max(1, config.consistentFrameCount)
         let maxInconsistent = max(0, config.maxInconsistentCount)
+        let tolerance = 1
 
-        if measured == activeBorder {
+        if measured.isApproximatelyEqual(to: activeBorder, tolerance: tolerance) {
             consistentCount = 0
             inconsistentCount = 0
             candidateBorder = activeBorder
             return activeBorder
         }
 
-        if candidateBorder == activeBorder {
-            // 开始跟踪新的候选黑边
+        if candidateBorder.isApproximatelyEqual(to: activeBorder, tolerance: 0) {
             candidateBorder = measured
             consistentCount = 1
             inconsistentCount = 0
-        } else if measured == candidateBorder {
+        } else if measured.isApproximatelyEqual(to: candidateBorder, tolerance: tolerance) {
             consistentCount += 1
             inconsistentCount = 0
         } else {
@@ -82,7 +110,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
             }
         }
 
-        if candidateBorder != activeBorder && consistentCount >= neededConfirm {
+        if !candidateBorder.isApproximatelyEqual(to: activeBorder, tolerance: 0), consistentCount >= neededConfirm {
             activeBorder = candidateBorder
             consistentCount = 0
             inconsistentCount = 0
@@ -172,7 +200,7 @@ public final class ImageProcessor: @unchecked Sendable {
         return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
     }
 
-    /// 针对 `32BGRA` 像素缓冲区的隔像素黑边扫描（零分配，CPU 极低）。
+    /// 针对 `32BGRA` 像素缓冲区的自动黑边检测（零分配，兼容暗场 unknown、字幕翼部对称与 `blurRemoveCnt` 内缩）。
     public static func detectBlackBorderBGRA(
         baseAddress: UnsafeRawPointer,
         width: Int,
@@ -180,54 +208,65 @@ public final class ImageProcessor: @unchecked Sendable {
         bytesPerRow: Int,
         config: BlackBorderConfig
     ) -> DetectedBorder {
-        guard width > 4, height > 4 else { return .zero }
         let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-        let threshold = config.threshold
-        let maxV = max(0, Int(Double(height) * max(0.05, min(0.45, config.maxBorderRatio))))
-        let maxH = max(0, Int(Double(width) * max(0.05, min(0.45, config.maxBorderRatio))))
-        let ignore = max(0, config.blurRemoveCnt)
         let stepX = max(1, width / 80)
         let stepY = max(1, height / 45)
-
-        @inline(__always)
-        func isBlackPixel(x: Int, y: Int) -> Bool {
+        let threshold = config.threshold
+        return detectBlackBorderCore(
+            width: width,
+            height: height,
+            stepX: stepX,
+            stepY: stepY,
+            config: config
+        ) { x, y in
             let idx = y * bytesPerRow + x * 4
             // BGRA 顺序：ptr[idx]=B, +1=G, +2=R
             return ptr[idx] <= threshold && ptr[idx + 1] <= threshold && ptr[idx + 2] <= threshold
         }
+    }
 
-        func isBlackRow(_ y: Int) -> Bool {
-            let xStart = min(ignore, width - 1)
-            let xEnd = max(xStart + 1, width - ignore)
-            let samples = max(1, (xEnd - xStart + stepX - 1) / stepX)
+    private static func detectBlackBorderCore(
+        width: Int,
+        height: Int,
+        stepX: Int,
+        stepY: Int,
+        config: BlackBorderConfig,
+        isBlackPixel: (Int, Int) -> Bool
+    ) -> DetectedBorder {
+        guard width > 4, height > 4 else { return .zero }
+        let ratio = max(0.05, min(0.45, config.maxBorderRatio))
+        let maxV = max(0, Int(Double(height) * ratio))
+        let maxH = max(0, Int(Double(width) * ratio))
+        let blurRemove = max(0, config.blurRemoveCnt)
+        let edgeSkip = min(1, max(0, blurRemove))
+
+        func isBlackSpan(fixed: Int, start: Int, end: Int, step: Int, horizontal: Bool) -> Bool {
+            guard end > start else { return false }
+            let samples = max(1, (end - start + step - 1) / step)
             let maxAllowed = max(0, samples / 30)
             var nonBlack = 0
-            var x = xStart
-            while x < xEnd {
-                if !isBlackPixel(x: x, y: y) {
+            var pos = start
+            while pos < end {
+                let black = horizontal ? isBlackPixel(pos, fixed) : isBlackPixel(fixed, pos)
+                if !black {
                     nonBlack += 1
                     if nonBlack > maxAllowed { return false }
                 }
-                x += stepX
+                pos += step
             }
             return true
         }
 
+        let xStart = min(edgeSkip, width - 1)
+        let xEnd = max(xStart + 1, width - edgeSkip)
+        let yStart = min(edgeSkip, height - 1)
+        let yEnd = max(yStart + 1, height - edgeSkip)
+
+        func isBlackRow(_ y: Int) -> Bool {
+            isBlackSpan(fixed: y, start: xStart, end: xEnd, step: stepX, horizontal: true)
+        }
         func isBlackCol(_ x: Int) -> Bool {
-            let yStart = min(ignore, height - 1)
-            let yEnd = max(yStart + 1, height - ignore)
-            let samples = max(1, (yEnd - yStart + stepY - 1) / stepY)
-            let maxAllowed = max(0, samples / 30)
-            var nonBlack = 0
-            var y = yStart
-            while y < yEnd {
-                if !isBlackPixel(x: x, y: y) {
-                    nonBlack += 1
-                    if nonBlack > maxAllowed { return false }
-                }
-                y += stepY
-            }
-            return true
+            isBlackSpan(fixed: x, start: yStart, end: yEnd, step: stepY, horizontal: false)
         }
 
         var top = 0
@@ -239,11 +278,82 @@ public final class ImageProcessor: @unchecked Sendable {
         var right = 0
         while right < maxH && isBlackCol(width - 1 - right) { right += 1 }
 
-        if top + bottom >= Int(Double(height) * 0.8) {
-            top = 0; bottom = 0
+        // 暗场/纯黑屏保护：上下或左右同时触达检测上限时视为 unknown，保持上一帧稳定黑边
+        if (maxV > 0 && top >= maxV && bottom >= maxV) || (maxH > 0 && left >= maxH && right >= maxH) {
+            return .unknown
         }
-        if left + right >= Int(Double(width) * 0.8) {
-            left = 0; right = 0
+
+        // 字幕/角标容错：当对称边已清晰识别出电影黑边时，若对边仅中间被字幕挡住但两侧翼部仍为纯黑，则自动对称补齐
+        let minSymV = max(3, height / 25)
+        let wingW = max(2, Int((Double(width) * 0.16).rounded()))
+        func hasBlackRowWings(_ y: Int) -> Bool {
+            let lEnd = min(width, xStart + wingW)
+            let rStart = max(0, xEnd - wingW)
+            return isBlackSpan(fixed: y, start: xStart, end: lEnd, step: stepX, horizontal: true)
+                && isBlackSpan(fixed: y, start: rStart, end: xEnd, step: stepX, horizontal: true)
+        }
+        if top >= minSymV && top < maxV && bottom < top {
+            var allWingsBlack = true
+            let yFrom = max(0, height - top)
+            let yTo = max(yFrom, height - 1 - bottom)
+            if yFrom <= yTo {
+                for y in yFrom...yTo where !hasBlackRowWings(y) {
+                    allWingsBlack = false
+                    break
+                }
+            }
+            if allWingsBlack { bottom = top }
+        } else if bottom >= minSymV && bottom < maxV && top < bottom {
+            var allWingsBlack = true
+            let yFrom = max(0, top)
+            let yTo = min(height - 1, bottom - 1)
+            if yFrom <= yTo {
+                for y in yFrom...yTo where !hasBlackRowWings(y) {
+                    allWingsBlack = false
+                    break
+                }
+            }
+            if allWingsBlack { top = bottom }
+        }
+
+        let minSymH = max(3, width / 25)
+        let wingH = max(2, Int((Double(height) * 0.16).rounded()))
+        func hasBlackColWings(_ x: Int) -> Bool {
+            let tEnd = min(height, yStart + wingH)
+            let bStart = max(0, yEnd - wingH)
+            return isBlackSpan(fixed: x, start: yStart, end: tEnd, step: stepY, horizontal: false)
+                && isBlackSpan(fixed: x, start: bStart, end: yEnd, step: stepY, horizontal: false)
+        }
+        if left >= minSymH && left < maxH && right < left {
+            var allWingsBlack = true
+            let xFrom = max(0, width - left)
+            let xTo = max(xFrom, width - 1 - right)
+            if xFrom <= xTo {
+                for x in xFrom...xTo where !hasBlackColWings(x) {
+                    allWingsBlack = false
+                    break
+                }
+            }
+            if allWingsBlack { right = left }
+        } else if right >= minSymH && right < maxH && left < right {
+            var allWingsBlack = true
+            let xFrom = max(0, left)
+            let xTo = min(width - 1, right - 1)
+            if xFrom <= xTo {
+                for x in xFrom...xTo where !hasBlackColWings(x) {
+                    allWingsBlack = false
+                    break
+                }
+            }
+            if allWingsBlack { left = right }
+        }
+
+        // 对齐 Hyperion.ng blurRemoveCnt：检测到黑边后向画面内多退若干像素，消除抗锯齿灰边
+        if blurRemove > 0 {
+            if top > 0 { top = min(maxV, top + blurRemove) }
+            if bottom > 0 { bottom = min(maxV, bottom + blurRemove) }
+            if left > 0 { left = min(maxH, left + blurRemove) }
+            if right > 0 { right = min(maxH, right + blurRemove) }
         }
 
         return DetectedBorder(top: top, bottom: bottom, left: left, right: right)
@@ -407,63 +517,19 @@ public final class ImageProcessor: @unchecked Sendable {
         config: BlackBorderConfig
     ) -> DetectedBorder {
         guard width > 4, height > 4, rgb.count >= width * height * 3 else { return .zero }
-
         let threshold = config.threshold
-        let maxV = max(0, Int(Double(height) * max(0.05, min(0.45, config.maxBorderRatio))))
-        let maxH = max(0, Int(Double(width) * max(0.05, min(0.45, config.maxBorderRatio))))
-        let ignore = max(0, config.blurRemoveCnt)
-
-        func isBlackPixel(x: Int, y: Int) -> Bool {
-            let idx = (y * width + x) * 3
-            return rgb[idx] <= threshold && rgb[idx + 1] <= threshold && rgb[idx + 2] <= threshold
-        }
-
-        func isBlackRow(_ y: Int) -> Bool {
-            let xStart = min(ignore, width - 1)
-            let xEnd = max(xStart + 1, width - ignore)
-            var nonBlack = 0
-            let maxAllowed = max(0, (xEnd - xStart) / 30)
-            for x in xStart..<xEnd {
-                if !isBlackPixel(x: x, y: y) {
-                    nonBlack += 1
-                    if nonBlack > maxAllowed { return false }
-                }
+        return rgb.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return .zero }
+            return detectBlackBorderCore(
+                width: width,
+                height: height,
+                stepX: 1,
+                stepY: 1,
+                config: config
+            ) { x, y in
+                let idx = (y * width + x) * 3
+                return ptr[idx] <= threshold && ptr[idx + 1] <= threshold && ptr[idx + 2] <= threshold
             }
-            return true
         }
-
-        func isBlackCol(_ x: Int) -> Bool {
-            let yStart = min(ignore, height - 1)
-            let yEnd = max(yStart + 1, height - ignore)
-            var nonBlack = 0
-            let maxAllowed = max(0, (yEnd - yStart) / 30)
-            for y in yStart..<yEnd {
-                if !isBlackPixel(x: x, y: y) {
-                    nonBlack += 1
-                    if nonBlack > maxAllowed { return false }
-                }
-            }
-            return true
-        }
-
-        var top = 0
-        while top < maxV && isBlackRow(top) { top += 1 }
-        var bottom = 0
-        while bottom < maxV && isBlackRow(height - 1 - bottom) { bottom += 1 }
-        var left = 0
-        while left < maxH && isBlackCol(left) { left += 1 }
-        var right = 0
-        while right < maxH && isBlackCol(width - 1 - right) { right += 1 }
-
-        if top + bottom >= Int(Double(height) * 0.8) {
-            top = 0
-            bottom = 0
-        }
-        if left + right >= Int(Double(width) * 0.8) {
-            left = 0
-            right = 0
-        }
-
-        return DetectedBorder(top: top, bottom: bottom, left: left, right: right)
     }
 }

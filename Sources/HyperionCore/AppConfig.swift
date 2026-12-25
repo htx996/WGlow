@@ -246,24 +246,27 @@ public struct CropInsets: Codable, Equatable, Sendable {
 
 public struct BlackBorderConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
-    /// 单通道亮度阈值（0 - 50，RGB 三通道都低于该值视为黑边像素）
+    /// 单通道亮度阈值（0 - 50，默认 13 ≈ Hyperion.ng 默认 5%，RGB 三通道都低于该值视为黑边像素）
     public var threshold: UInt8
-    /// 忽略最外侧边缘像素数（避免圆角/窗口阴影干扰）
+    /// 检测到黑边后向画面内多退的像素数（消除边缘抗锯齿暗边）
     public var blurRemoveCnt: Int
     /// 最大检测黑边比例（0.05 - 0.45）
     public var maxBorderRatio: Double
-    /// 防抖确认帧数：连续检测到相同黑边多少帧后才切换
+    /// 防抖确认帧数：连续检测到稳定黑边多少帧后才切换（对齐 Hyperion.ng 默认 50）
     public var consistentFrameCount: Int
-    /// 抗波动宽容帧数：偶发不一致时保留当前黑边
+    /// 抗波动宽容帧数：偶发不一致时保留当前黑边（对齐 Hyperion.ng 默认 10）
     public var maxInconsistentCount: Int
+    /// 整帧过暗/无法判定时保持当前黑边的最大帧数，超过后回退无黑边（对齐 Hyperion.ng 默认 600）
+    public var unknownFrameCount: Int
 
     public init(
         enabled: Bool = true,
-        threshold: UInt8 = 5,
+        threshold: UInt8 = 13,
         blurRemoveCnt: Int = 1,
         maxBorderRatio: Double = 0.35,
         consistentFrameCount: Int = 50,
-        maxInconsistentCount: Int = 10
+        maxInconsistentCount: Int = 10,
+        unknownFrameCount: Int = 600
     ) {
         self.enabled = enabled
         self.threshold = threshold
@@ -271,6 +274,22 @@ public struct BlackBorderConfig: Codable, Equatable, Sendable {
         self.maxBorderRatio = maxBorderRatio
         self.consistentFrameCount = consistentFrameCount
         self.maxInconsistentCount = maxInconsistentCount
+        self.unknownFrameCount = unknownFrameCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, threshold, blurRemoveCnt, maxBorderRatio, consistentFrameCount, maxInconsistentCount, unknownFrameCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.threshold = try c.decodeIfPresent(UInt8.self, forKey: .threshold) ?? 13
+        self.blurRemoveCnt = try c.decodeIfPresent(Int.self, forKey: .blurRemoveCnt) ?? 1
+        self.maxBorderRatio = try c.decodeIfPresent(Double.self, forKey: .maxBorderRatio) ?? 0.35
+        self.consistentFrameCount = try c.decodeIfPresent(Int.self, forKey: .consistentFrameCount) ?? 50
+        self.maxInconsistentCount = try c.decodeIfPresent(Int.self, forKey: .maxInconsistentCount) ?? 10
+        self.unknownFrameCount = try c.decodeIfPresent(Int.self, forKey: .unknownFrameCount) ?? 600
     }
 }
 

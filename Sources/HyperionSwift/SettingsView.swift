@@ -774,8 +774,10 @@ struct SettingsView: View {
                 Toggle("启用黑边检测", isOn: $controller.config.instances[index].capture.blackBorder.enabled)
                 if controller.config.instances[index].capture.blackBorder.enabled {
                     HStack {
-                        Text("黑边阈值: \(controller.config.instances[index].capture.blackBorder.threshold)")
-                            .frame(width: 96, alignment: .leading)
+                        let th = controller.config.instances[index].capture.blackBorder.threshold
+                        let pct = Int((Double(th) / 255.0 * 100.0).rounded())
+                        Text("黑边阈值: \(th) (\(pct)%)")
+                            .frame(width: 118, alignment: .leading)
                         Slider(
                             value: Binding(
                                 get: { Double(controller.config.instances[index].capture.blackBorder.threshold) },
@@ -784,6 +786,10 @@ struct SettingsView: View {
                             in: 0...50,
                             step: 1
                         )
+                        Button("恢复默认") {
+                            controller.config.instances[index].capture.blackBorder = BlackBorderConfig()
+                        }
+                        .controlSize(.small)
                     }
                     HStack {
                         Stepper(
@@ -797,6 +803,9 @@ struct SettingsView: View {
                             in: 0...30
                         )
                     }
+                    Text("默认 13（约 5%）与 Hyperion.ng 一致，自动适配桌面、暗场保持及带字幕电影。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 12) {
