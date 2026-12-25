@@ -11,6 +11,9 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 SRC_RESOURCES_DIR="$ROOT_DIR/Resources"
 ICON_FILE="$SRC_RESOURCES_DIR/AppIcon.icns"
+ICON_COMPOSER_DIR="$SRC_RESOURCES_DIR/AppIcon.icon"
+ASSETS_CAR_FILE="$SRC_RESOURCES_DIR/Assets.car"
+ACTOOL_BIN="${ACTOOL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/actool}"
 
 echo "==> Building $APP_NAME (release)..."
 cd "$ROOT_DIR"
@@ -32,6 +35,20 @@ fi
 if [[ -f "$SRC_RESOURCES_DIR/AppIcon_Light.icns" ]]; then
     cp "$SRC_RESOURCES_DIR/AppIcon_Light.icns" "$RESOURCES_DIR/AppIcon_Light.icns"
 fi
+if [[ -f "$ASSETS_CAR_FILE" ]]; then
+    cp "$ASSETS_CAR_FILE" "$RESOURCES_DIR/Assets.car"
+elif [[ -d "$ICON_COMPOSER_DIR" && -x "$ACTOOL_BIN" ]]; then
+    "$ACTOOL_BIN" "$ICON_COMPOSER_DIR" \
+        --compile "$RESOURCES_DIR" \
+        --app-icon AppIcon \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region zh_CN \
+        --target-device mac \
+        --platform macosx \
+        --minimum-deployment-target 14.0 \
+        --output-partial-info-plist /dev/null >/dev/null
+fi
 for f in "$SRC_RESOURCES_DIR"/menubar_color_18*.png; do
     if [[ -f "$f" ]]; then
         cp "$f" "$RESOURCES_DIR/"
@@ -50,6 +67,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
     <key>CFBundleDisplayName</key>
     <string>WGlow</string>
     <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.hyperionswift.client</string>

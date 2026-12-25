@@ -32,7 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.onPermissionRequired = { [weak self] in
             self?.presentPermissionAlert()
         }
-        setupAdaptiveAppIcon()
+        if #available(macOS 26.0, *) {
+            // macOS 26+ 使用 Assets.car (AppIcon.icon) 原生适配浅色、深色、透明与色调图标，不覆盖 applicationIconImage
+        } else {
+            setupAdaptiveAppIcon()
+        }
         setupStatusItem()
         setupPopover()
         setupClickOutsideToEndEditing()
