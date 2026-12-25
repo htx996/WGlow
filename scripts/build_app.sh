@@ -15,9 +15,17 @@ ICON_COMPOSER_DIR="$SRC_RESOURCES_DIR/AppIcon.icon"
 ASSETS_CAR_FILE="$SRC_RESOURCES_DIR/Assets.car"
 ACTOOL_BIN="${ACTOOL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/actool}"
 
+MIN_MACOS_VERSION="14.0"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+SDK_LINKER_FLAGS=()
+if [[ -n "$SDK_VERSION" ]]; then
+    SDK_LINKER_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker "$MIN_MACOS_VERSION" -Xlinker "$SDK_VERSION")
+    echo "==> Linking against macOS SDK $SDK_VERSION (min $MIN_MACOS_VERSION)..."
+fi
+
 echo "==> Building $APP_NAME (release)..."
 cd "$ROOT_DIR"
-swift build -c release "$@"
+swift build -c release "$@" "${SDK_LINKER_FLAGS[@]}"
 
 BIN_PATH="$(swift build -c release "$@" --show-bin-path)/$BIN_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
