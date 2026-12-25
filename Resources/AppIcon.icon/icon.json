@@ -20,7 +20,7 @@
       "layers": [
         {
           "glass": true,
-          "image-name": "Foreground_WLED.svg",
+          "image-name": "Foreground_WLED.png",
           "name": "WGlow",
           "position": {
             "scale": 1.12,
