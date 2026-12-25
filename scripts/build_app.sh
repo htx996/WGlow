@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="WGlow"
+BIN_NAME="HyperionSwift"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DIST_DIR="$ROOT_DIR/dist"
+APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+SRC_RESOURCES_DIR="$ROOT_DIR/Resources"
+ICON_FILE="$SRC_RESOURCES_DIR/AppIcon.icns"
+
+echo "==> Building $APP_NAME (release)..."
+cd "$ROOT_DIR"
+swift build -c release "$@"
+
+BIN_PATH="$(swift build -c release "$@" --show-bin-path)/$BIN_NAME"
+if [[ ! -f "$BIN_PATH" ]]; then
+    echo "Error: built binary not found at $BIN_PATH"
+    exit 1
+fi
+
+echo "==> Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
+if [[ -f "$ICON_FILE" ]]; then
+    cp "$ICON_FILE" "$RESOURCES_DIR/AppIcon.icns"
+fi
+if [[ -f "$SRC_RESOURCES_DIR/AppIcon_Light.icns" ]]; then
+    cp "$SRC_RESOURCES_DIR/AppIcon_Light.icns" "$RESOURCES_DIR/AppIcon_Light.icns"
+fi
+for f in "$SRC_RESOURCES_DIR"/menubar_color_18*.png; do
+    if [[ -f "$f" ]]; then
+        cp "$f" "$RESOURCES_DIR/"
+    fi
+done
+
+cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleExecutable</key>
+    <string>WGlow</string>
+    <key>CFBundleDisplayName</key>
+    <string>WGlow</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.hyperionswift.client</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>WGlow</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>WGlow 需要屏幕录制权限以实时采集画面颜色并同步到氛围灯。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>WGlow 需要本地网络权限以连接局域网内的 WLED 控制器或 Hyperion.ng 服务。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_wled._tcp</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+PLIST
+
+echo "==> Ad-hoc signing $APP_BUNDLE..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+echo "==> Done! App bundle created at:"
+echo "    $APP_BUNDLE"

@@ -1,0 +1,171 @@
+import Foundation
+
+public struct WLEDDeviceInfo: Equatable, Sendable {
+    public let name: String
+    public let version: String
+    public let ledCount: Int
+    public let isOn: Bool
+    public let brightness: Int // 0..255
+    public let currentEffectID: Int
+    public let isLiveActive: Bool
+    public let liveSource: String?
+    public let effects: [WLEDEffectItem]
+
+    public init(
+        name: String,
+        version: String,
+        ledCount: Int,
+        isOn: Bool,
+        brightness: Int,
+        currentEffectID: Int,
+        isLiveActive: Bool,
+        liveSource: String?,
+        effects: [WLEDEffectItem]
+    ) {
+        self.name = name
+        self.version = version
+        self.ledCount = ledCount
+        self.isOn = isOn
+        self.brightness = brightness
+        self.currentEffectID = currentEffectID
+        self.isLiveActive = isLiveActive
+        self.liveSource = liveSource
+        self.effects = effects
+    }
+}
+
+public struct WLEDEffectItem: Equatable, Identifiable, Sendable {
+    public let id: Int
+    public let name: String
+
+    public init(id: Int, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+public enum WLEDJSONError: LocalizedError {
+    case invalidURL
+    case httpError(Int)
+    case decodingError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "WLED HTTP 地址无效"
+        case .httpError(let code): return "WLED HTTP 错误: \(code)"
+        case .decodingError(let msg): return "WLED 响应解析失败: \(msg)"
+        }
+    }
+}
+
+/// WLED HTTP JSON API 客户端（/json, /json/state）。
+/// 支持读取设备信息/灯珠数量、电源开关、亮度、切换内置特效、纯色控制与退出实时覆盖。
+public final class WLEDJSONClient: @unchecked Sendable {
+    private let session: URLSession
+
+    public init(timeout: TimeInterval = 4.0) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout * 2
+        self.session = URLSession(configuration: cfg)
+    }
+
+    public func fetchDeviceInfo(config: WLEDServerConfig) async throws -> WLEDDeviceInfo {
+        guard let url = config.baseHTTPURL?.appendingPathComponent("json") else {
+            throw WLEDJSONError.invalidURL
+        }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw WLEDJSONError.httpError(code)
+        }
+        return try Self.parseDeviceInfo(data: data)
+    }
+
+    public func setState(_ payload: [String: Any], config: WLEDServerConfig) async throws {
+        guard let url = config.baseHTTPURL?.appendingPathComponent("json/state") else {
+            throw WLEDJSONError.invalidURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw WLEDJSONError.httpError(code)
+        }
+    }
+
+    public func setPower(on: Bool, config: WLEDServerConfig) async throws {
+        try await setState(["on": on], config: config)
+    }
+
+    public func setBrightness(_ brightness: Int, config: WLEDServerConfig) async throws {
+        let clamped = max(1, min(255, brightness))
+        try await setState(["on": true, "bri": clamped], config: config)
+    }
+
+    public func triggerEffect(effectID: Int, config: WLEDServerConfig) async throws {
+        try await setState([
+            "on": true,
+            "lor": 2, // 临时忽略实时流以便查看内置特效
+            "seg": [["id": 0, "fx": effectID]]
+        ], config: config)
+    }
+
+    public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig) async throws {
+        try await setState([
+            "on": true,
+            "lor": 2,
+            "seg": [["id": 0, "fx": 0, "col": [[r, g, b]]]]
+        ], config: config)
+    }
+
+    /// 恢复接受实时 DDP 流（清除特效/纯色覆盖）。
+    public func resumeLiveStream(config: WLEDServerConfig) async throws {
+        try await setState([
+            "on": true,
+            "lor": 0
+        ], config: config)
+    }
+
+    // MARK: - Parser (exposed internally for unit tests)
+
+    static func parseDeviceInfo(data: Data) throws -> WLEDDeviceInfo {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw WLEDJSONError.decodingError("非 JSON 对象")
+        }
+        let state = root["state"] as? [String: Any] ?? [:]
+        let info = root["info"] as? [String: Any] ?? [:]
+        let leds = info["leds"] as? [String: Any] ?? [:]
+        let segs = state["seg"] as? [[String: Any]] ?? []
+        let effectNames = root["effects"] as? [String] ?? []
+
+        let name = (info["name"] as? String) ?? "WLED"
+        let version = (info["ver"] as? String) ?? "-"
+        let ledCount = (leds["count"] as? NSNumber)?.intValue ?? 0
+        let isOn = (state["on"] as? Bool) ?? false
+        let brightness = (state["bri"] as? NSNumber)?.intValue ?? 128
+        let currentEffectID = (segs.first?["fx"] as? NSNumber)?.intValue ?? 0
+        let isLiveActive = (info["live"] as? Bool) ?? false
+        let liveSource = info["lm"] as? String
+
+        let effects = effectNames.enumerated().map { idx, label in
+            WLEDEffectItem(id: idx, name: label)
+        }.filter { !$0.name.isEmpty }
+
+        return WLEDDeviceInfo(
+            name: name,
+            version: version,
+            ledCount: ledCount,
+            isOn: isOn,
+            brightness: brightness,
+            currentEffectID: currentEffectID,
+            isLiveActive: isLiveActive,
+            liveSource: liveSource,
+            effects: effects
+        )
+    }
+}

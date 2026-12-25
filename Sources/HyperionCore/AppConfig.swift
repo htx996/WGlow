@@ -1,0 +1,517 @@
+import Foundation
+
+public enum OutputBackendKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case wled = "wled"
+    case hyperion = "hyperion"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .wled: return "直连 WLED（UDP DDP）"
+        case .hyperion: return "Hyperion.ng（TCP FlatBuffers）"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .wled: return "WLED"
+        case .hyperion: return "Hyperion"
+        }
+    }
+}
+
+public enum WLEDStartCorner: String, Codable, CaseIterable, Identifiable, Sendable {
+    case topLeft = "topLeft"
+    case topRight = "topRight"
+    case bottomRight = "bottomRight"
+    case bottomLeft = "bottomLeft"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .topLeft: return "左上角"
+        case .topRight: return "右上角"
+        case .bottomRight: return "右下角"
+        case .bottomLeft: return "左下角"
+        }
+    }
+}
+
+public struct WLEDLayoutConfig: Codable, Equatable, Sendable {
+    public var topCount: Int
+    public var rightCount: Int
+    public var bottomCount: Int
+    public var leftCount: Int
+    public var startCorner: WLEDStartCorner
+    public var clockwise: Bool
+    /// 起始灯珠偏移量（沿当前起点角落与走向继续偏移多少颗灯珠，0 ..< totalLEDs）
+    public var startOffset: Int
+    /// 上/下边水平采样深度（对应 hyperion.ng `hdepth`，0.02 - 0.35）
+    public var hDepthRatio: Double
+    /// 左/右边垂直采样深度（对应 hyperion.ng `vdepth`，0.02 - 0.35）
+    public var vDepthRatio: Double
+    /// WLED 硬件总灯珠数（0 表示等于 totalLEDs；大于 totalLEDs 时末尾补黑）
+    public var hardwareLEDCount: Int
+    /// 灯珠黑名单起始索引（对应 hyperion.ng `ledBlacklist.start`）
+    public var blacklistStart: Int
+    /// 灯珠黑名单数量（对应 hyperion.ng `ledBlacklist.num`）
+    public var blacklistCount: Int
+    /// 前置屏蔽灯珠数量（0..<leadingBlacklistCount 保持熄灭，用于同时跳过前端引线与末尾重叠尾灯）
+    public var leadingBlacklistCount: Int
+
+    public init(
+        topCount: Int = 30,
+        rightCount: Int = 18,
+        bottomCount: Int = 30,
+        leftCount: Int = 18,
+        startCorner: WLEDStartCorner = .bottomLeft,
+        clockwise: Bool = true,
+        startOffset: Int = 72,
+        sampleDepthRatio: Double = 0.08,
+        hDepthRatio: Double? = nil,
+        vDepthRatio: Double = 0.05,
+        hardwareLEDCount: Int = 120,
+        blacklistStart: Int = 96,
+        blacklistCount: Int = 25,
+        leadingBlacklistCount: Int = 0
+    ) {
+        self.topCount = topCount
+        self.rightCount = rightCount
+        self.bottomCount = bottomCount
+        self.leftCount = leftCount
+        self.startCorner = startCorner
+        self.clockwise = clockwise
+        self.startOffset = startOffset
+        self.hDepthRatio = hDepthRatio ?? sampleDepthRatio
+        self.vDepthRatio = vDepthRatio
+        self.hardwareLEDCount = hardwareLEDCount
+        self.blacklistStart = blacklistStart
+        self.blacklistCount = blacklistCount
+        self.leadingBlacklistCount = leadingBlacklistCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.topCount = try c.decodeIfPresent(Int.self, forKey: .topCount) ?? 30
+        self.rightCount = try c.decodeIfPresent(Int.self, forKey: .rightCount) ?? 18
+        self.bottomCount = try c.decodeIfPresent(Int.self, forKey: .bottomCount) ?? 30
+        self.leftCount = try c.decodeIfPresent(Int.self, forKey: .leftCount) ?? 18
+        self.startCorner = try c.decodeIfPresent(WLEDStartCorner.self, forKey: .startCorner) ?? .bottomLeft
+        self.clockwise = try c.decodeIfPresent(Bool.self, forKey: .clockwise) ?? true
+        self.startOffset = try c.decodeIfPresent(Int.self, forKey: .startOffset) ?? 72
+        let legacyDepth = try c.decodeIfPresent(Double.self, forKey: .legacySampleDepthRatio)
+        self.hDepthRatio = try c.decodeIfPresent(Double.self, forKey: .hDepthRatio) ?? legacyDepth ?? 0.08
+        self.vDepthRatio = try c.decodeIfPresent(Double.self, forKey: .vDepthRatio) ?? legacyDepth ?? 0.05
+        self.hardwareLEDCount = try c.decodeIfPresent(Int.self, forKey: .hardwareLEDCount) ?? 120
+        self.blacklistStart = try c.decodeIfPresent(Int.self, forKey: .blacklistStart) ?? 96
+        self.blacklistCount = try c.decodeIfPresent(Int.self, forKey: .blacklistCount) ?? 25
+        self.leadingBlacklistCount = try c.decodeIfPresent(Int.self, forKey: .leadingBlacklistCount) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(topCount, forKey: .topCount)
+        try c.encode(rightCount, forKey: .rightCount)
+        try c.encode(bottomCount, forKey: .bottomCount)
+        try c.encode(leftCount, forKey: .leftCount)
+        try c.encode(startCorner, forKey: .startCorner)
+        try c.encode(clockwise, forKey: .clockwise)
+        try c.encode(startOffset, forKey: .startOffset)
+        try c.encode(hDepthRatio, forKey: .hDepthRatio)
+        try c.encode(vDepthRatio, forKey: .vDepthRatio)
+        try c.encode(hardwareLEDCount, forKey: .hardwareLEDCount)
+        try c.encode(blacklistStart, forKey: .blacklistStart)
+        try c.encode(blacklistCount, forKey: .blacklistCount)
+        try c.encode(leadingBlacklistCount, forKey: .leadingBlacklistCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case topCount, rightCount, bottomCount, leftCount
+        case startCorner, clockwise, startOffset
+        case hDepthRatio, vDepthRatio
+        case legacySampleDepthRatio = "sampleDepthRatio"
+        case hardwareLEDCount, blacklistStart, blacklistCount, leadingBlacklistCount
+    }
+
+    /// 判断物理灯珠索引是否处于前置或常规黑名单屏蔽区间内。
+    @inlinable
+    public func isPhysicalLEDOff(_ physicalIndex: Int) -> Bool {
+        if leadingBlacklistCount > 0 && physicalIndex >= 0 && physicalIndex < leadingBlacklistCount {
+            return true
+        }
+        if blacklistCount > 0 && physicalIndex >= blacklistStart && physicalIndex < blacklistStart + blacklistCount {
+            return true
+        }
+        return false
+    }
+
+    public var totalLEDs: Int {
+        max(0, topCount) + max(0, rightCount) + max(0, bottomCount) + max(0, leftCount)
+    }
+
+    /// 实际发送给 WLED 的灯珠数（包含末尾黑名单补黑）
+    public var outputLEDCount: Int {
+        max(totalLEDs, hardwareLEDCount)
+    }
+
+    public var normalizedStartOffset: Int {
+        let total = totalLEDs
+        guard total > 0 else { return 0 }
+        let mod = startOffset % total
+        return mod >= 0 ? mod : mod + total
+    }
+}
+
+public struct ColorCalibrationConfig: Codable, Equatable, Sendable {
+    /// 亮度（0.0 - 1.0）
+    public var brightness: Double
+    /// 独立 RGB Gamma（0.5 - 4.0）
+    public var gammaRed: Double
+    public var gammaGreen: Double
+    public var gammaBlue: Double
+    /// 白平衡 / 通道增益（0.2 - 1.5，用于纠正偏色灯珠）
+    public var gainRed: Double
+    public var gainGreen: Double
+    public var gainBlue: Double
+    /// 饱和度增益（0.0 - 2.5，1.0 为原色）
+    public var saturation: Double
+    /// 暗部归零阈值（0 - 30，避免低灰底噪让灯带微亮）
+    public var blackThreshold: UInt8
+
+    public init(
+        brightness: Double = 1.0,
+        gammaRed: Double = 2.2,
+        gammaGreen: Double = 2.2,
+        gammaBlue: Double = 2.2,
+        gainRed: Double = 1.0,
+        gainGreen: Double = 1.0,
+        gainBlue: Double = 1.0,
+        saturation: Double = 1.0,
+        blackThreshold: UInt8 = 0
+    ) {
+        self.brightness = brightness
+        self.gammaRed = gammaRed
+        self.gammaGreen = gammaGreen
+        self.gammaBlue = gammaBlue
+        self.gainRed = gainRed
+        self.gainGreen = gainGreen
+        self.gainBlue = gainBlue
+        self.saturation = saturation
+        self.blackThreshold = blackThreshold
+    }
+}
+
+public struct SmoothingConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    /// 过渡时间常数（毫秒，20 - 600，越大越柔顺）
+    public var timeMs: Double
+    /// 输出刷新率（Hz，15 - 90，独立于抓屏 FPS，低抓屏帧率也能丝滑渐变）
+    public var updateFrequencyHz: Double
+    /// 小于该亮度值时直接归零，防止拖尾微亮
+    public var minOutputValue: UInt8
+
+    public init(
+        enabled: Bool = false,
+        timeMs: Double = 140,
+        updateFrequencyHz: Double = 45,
+        minOutputValue: UInt8 = 0
+    ) {
+        self.enabled = enabled
+        self.timeMs = timeMs
+        self.updateFrequencyHz = updateFrequencyHz
+        self.minOutputValue = minOutputValue
+    }
+}
+
+public struct CropInsets: Codable, Equatable, Sendable {
+    /// 归一化或像素裁剪（px，直接传给 SCStreamConfiguration.sourceRect 由 GPU 硬件裁剪）
+    public var top: Int
+    public var bottom: Int
+    public var left: Int
+    public var right: Int
+
+    public init(top: Int = 0, bottom: Int = 0, left: Int = 0, right: Int = 0) {
+        self.top = top
+        self.bottom = bottom
+        self.left = left
+        self.right = right
+    }
+
+    public var isZero: Bool {
+        top <= 0 && bottom <= 0 && left <= 0 && right <= 0
+    }
+}
+
+public struct BlackBorderConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    /// 单通道亮度阈值（0 - 50，RGB 三通道都低于该值视为黑边像素）
+    public var threshold: UInt8
+    /// 忽略最外侧边缘像素数（避免圆角/窗口阴影干扰）
+    public var blurRemoveCnt: Int
+    /// 最大检测黑边比例（0.05 - 0.45）
+    public var maxBorderRatio: Double
+    /// 防抖确认帧数：连续检测到相同黑边多少帧后才切换
+    public var consistentFrameCount: Int
+    /// 抗波动宽容帧数：偶发不一致时保留当前黑边
+    public var maxInconsistentCount: Int
+
+    public init(
+        enabled: Bool = true,
+        threshold: UInt8 = 5,
+        blurRemoveCnt: Int = 1,
+        maxBorderRatio: Double = 0.35,
+        consistentFrameCount: Int = 50,
+        maxInconsistentCount: Int = 10
+    ) {
+        self.enabled = enabled
+        self.threshold = threshold
+        self.blurRemoveCnt = blurRemoveCnt
+        self.maxBorderRatio = maxBorderRatio
+        self.consistentFrameCount = consistentFrameCount
+        self.maxInconsistentCount = maxInconsistentCount
+    }
+}
+
+public struct CaptureConfig: Codable, Equatable, Sendable {
+    /// nil 表示默认主显示器
+    public var displayID: UInt32?
+    public var targetWidth: Int
+    public var targetHeight: Int
+    public var maxFPS: Int
+    public var showsCursor: Bool
+    public var crop: CropInsets
+    public var blackBorder: BlackBorderConfig
+
+    public init(
+        displayID: UInt32? = nil,
+        targetWidth: Int = 320,
+        targetHeight: Int = 180,
+        maxFPS: Int = 25,
+        showsCursor: Bool = false,
+        crop: CropInsets = CropInsets(),
+        blackBorder: BlackBorderConfig = BlackBorderConfig()
+    ) {
+        self.displayID = displayID
+        self.targetWidth = targetWidth
+        self.targetHeight = targetHeight
+        self.maxFPS = maxFPS
+        self.showsCursor = showsCursor
+        self.crop = crop
+        self.blackBorder = blackBorder
+    }
+}
+
+public struct HyperionServerConfig: Codable, Equatable, Sendable {
+    public var host: String
+    public var flatBufferPort: UInt16
+    public var httpPort: UInt16
+    public var useHTTPS: Bool
+    public var origin: String
+    public var priority: Int32
+    public var authToken: String
+    public var instanceID: Int
+
+    public init(
+        host: String = "127.0.0.1",
+        flatBufferPort: UInt16 = 19400,
+        httpPort: UInt16 = 8090,
+        useHTTPS: Bool = false,
+        origin: String = "WGlow",
+        priority: Int32 = 120,
+        authToken: String = "",
+        instanceID: Int = 0
+    ) {
+        self.host = host
+        self.flatBufferPort = flatBufferPort
+        self.httpPort = httpPort
+        self.useHTTPS = useHTTPS
+        self.origin = origin
+        self.priority = priority
+        self.authToken = authToken
+        self.instanceID = instanceID
+    }
+
+    public var webUIURL: URL? {
+        let scheme = useHTTPS ? "https" : "http"
+        return URL(string: "\(scheme)://\(host):\(httpPort)")
+    }
+
+    public var jsonRPCURL: URL? {
+        let scheme = useHTTPS ? "https" : "http"
+        return URL(string: "\(scheme)://\(host):\(httpPort)/json-rpc")
+    }
+}
+
+public struct WLEDServerConfig: Codable, Equatable, Sendable {
+    public var host: String
+    public var ddpPort: UInt16
+    public var httpPort: UInt16
+    public var layout: WLEDLayoutConfig
+
+    public init(
+        host: String = "192.168.2.31",
+        ddpPort: UInt16 = 4048,
+        httpPort: UInt16 = 80,
+        layout: WLEDLayoutConfig = WLEDLayoutConfig()
+    ) {
+        self.host = host
+        self.ddpPort = ddpPort
+        self.httpPort = httpPort
+        self.layout = layout
+    }
+
+    public var baseHTTPURL: URL? {
+        URL(string: "http://\(host):\(httpPort)")
+    }
+}
+
+/// 单个独立的灯带实例配置。多个实例若指向同一显示器，会共享同一路 `SCStream` 抓屏流以节省 CPU。
+public struct LEDInstanceConfig: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var isEnabled: Bool
+    public var backendKind: OutputBackendKind
+    public var wled: WLEDServerConfig
+    public var hyperion: HyperionServerConfig
+    public var capture: CaptureConfig
+    public var calibration: ColorCalibrationConfig
+    public var smoothing: SmoothingConfig
+
+    public init(
+        id: UUID = UUID(),
+        name: String = "First LED Hardware instance",
+        isEnabled: Bool = true,
+        backendKind: OutputBackendKind = .wled,
+        wled: WLEDServerConfig = WLEDServerConfig(),
+        hyperion: HyperionServerConfig = HyperionServerConfig(),
+        capture: CaptureConfig = CaptureConfig(),
+        calibration: ColorCalibrationConfig = ColorCalibrationConfig(),
+        smoothing: SmoothingConfig = SmoothingConfig()
+    ) {
+        self.id = id
+        self.name = name
+        self.isEnabled = isEnabled
+        self.backendKind = backendKind
+        self.wled = wled
+        self.hyperion = hyperion
+        self.capture = capture
+        self.calibration = calibration
+        self.smoothing = smoothing
+    }
+}
+
+public enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case monochrome = "monochrome"
+    case colorful = "colorful"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .monochrome: return "单色（开启白色 / 关闭浅灰）"
+        case .colorful: return "彩色（开启彩色 / 关闭浅灰）"
+        }
+    }
+}
+
+public struct AppConfig: Codable, Equatable, Sendable {
+    public var autoStartCaptureOnLaunch: Bool
+    public var menuBarIconStyle: MenuBarIconStyle
+    public var instances: [LEDInstanceConfig]
+    public var selectedInstanceID: UUID?
+
+    public init(
+        autoStartCaptureOnLaunch: Bool = true,
+        menuBarIconStyle: MenuBarIconStyle = .monochrome,
+        instances: [LEDInstanceConfig] = [LEDInstanceConfig()],
+        selectedInstanceID: UUID? = nil
+    ) {
+        self.autoStartCaptureOnLaunch = autoStartCaptureOnLaunch
+        self.menuBarIconStyle = menuBarIconStyle
+        self.instances = instances.isEmpty ? [LEDInstanceConfig()] : instances
+        self.selectedInstanceID = selectedInstanceID ?? self.instances.first?.id
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.autoStartCaptureOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartCaptureOnLaunch) ?? true
+        self.menuBarIconStyle = try c.decodeIfPresent(MenuBarIconStyle.self, forKey: .menuBarIconStyle) ?? .monochrome
+        let decodedInstances = try c.decodeIfPresent([LEDInstanceConfig].self, forKey: .instances) ?? []
+        self.instances = decodedInstances
+        self.selectedInstanceID = try c.decodeIfPresent(UUID.self, forKey: .selectedInstanceID)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoStartCaptureOnLaunch, menuBarIconStyle, instances, selectedInstanceID
+    }
+
+    private static let storageKey = "com.hyperionswift.config.v3"
+
+    public static func load() -> AppConfig {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(AppConfig.self, from: data),
+              !decoded.instances.isEmpty else {
+            return AppConfig()
+        }
+        return decoded
+    }
+
+    public func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    public enum ConfigIOError: LocalizedError, Equatable, Sendable {
+        case emptyInstances
+        case invalidFormat(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .emptyInstances:
+                return "配置文件中没有包含任何输出实例。"
+            case .invalidFormat(let msg):
+                return "配置文件格式无效：\(msg)"
+            }
+        }
+    }
+
+    /// 导出为可读的格式化 JSON 数据（键有序，便于备份与对比）。
+    public func exportJSONData() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    /// 从 JSON 数据导入并校验配置，兼容旧版缺少新可选字段的备份文件。
+    public static func importJSONData(_ data: Data) throws -> AppConfig {
+        var decoded: AppConfig
+        do {
+            decoded = try JSONDecoder().decode(AppConfig.self, from: data)
+        } catch {
+            throw ConfigIOError.invalidFormat(error.localizedDescription)
+        }
+        guard !decoded.instances.isEmpty else {
+            throw ConfigIOError.emptyInstances
+        }
+
+        // 若手动编辑 JSON 导致实例 ID 重复，则自动重新分配唯一 ID
+        var seenIDs = Set<UUID>()
+        for i in decoded.instances.indices {
+            if !seenIDs.insert(decoded.instances[i].id).inserted {
+                decoded.instances[i].id = UUID()
+                seenIDs.insert(decoded.instances[i].id)
+            }
+        }
+
+        if let sel = decoded.selectedInstanceID,
+           decoded.instances.contains(where: { $0.id == sel }) {
+            // 保留有效的选中实例
+        } else {
+            decoded.selectedInstanceID = decoded.instances.first?.id
+        }
+        return decoded
+    }
+}

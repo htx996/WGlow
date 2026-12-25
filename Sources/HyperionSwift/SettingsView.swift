@@ -1,0 +1,1467 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import HyperionCore
+
+struct SettingsView: View {
+    @ObservedObject var controller: AppController
+
+    private struct TabItem: Identifiable {
+        let id: Int
+        let title: String
+        let icon: String
+    }
+
+    private func tabs(for kind: OutputBackendKind) -> [TabItem] {
+        if kind == .wled {
+            return [
+                TabItem(id: 0, title: "实例与连接", icon: "network"),
+                TabItem(id: 1, title: "灯珠布局", icon: "light.strip.2"),
+                TabItem(id: 2, title: "校色与平滑", icon: "paintpalette"),
+                TabItem(id: 3, title: "采集与黑边", icon: "display"),
+                TabItem(id: 4, title: "设备与特效", icon: "sparkles")
+            ]
+        }
+        return [
+            TabItem(id: 0, title: "实例与连接", icon: "network"),
+            TabItem(id: 3, title: "采集与黑边", icon: "display"),
+            TabItem(id: 4, title: "设备与特效", icon: "sparkles")
+        ]
+    }
+
+    var body: some View {
+        Group {
+            if let idx = controller.selectedInstanceIndex {
+                let kind = controller.config.instances[idx].backendKind
+                let availableTabs = tabs(for: kind)
+                let activeTab = availableTabs.contains(where: { $0.id == controller.selectedSettingsTab })
+                    ? controller.selectedSettingsTab
+                    : 0
+
+                Group {
+                    switch activeTab {
+                    case 0: connectionTab(index: idx)
+                    case 1: layoutTab(index: idx)
+                    case 2: colorAndSmoothingTab(index: idx)
+                    case 3: captureTab(index: idx)
+                    case 4: deviceControlTab(index: idx)
+                    default: connectionTab(index: idx)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    nativeToolbarTabBar(items: availableTabs, selected: activeTab)
+                }
+            } else {
+                Text("请先创建一个输出实例")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .sheet(isPresented: $controller.isPresentingAddWLEDSheet, onDismiss: {
+            controller.dismissAddWLEDSheet()
+        }) {
+            AddWLEDInstanceSheet(controller: controller)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { controller.renamingInstanceID != nil },
+                set: { if !$0 { controller.cancelRenameInstance() } }
+            )
+        ) {
+            RenameInstanceSheet(controller: controller)
+        }
+    }
+
+    /// 适配 macOS 26/27 液态玻璃效果的悬浮分页工具栏（透明融合红黄绿标题栏区域）
+    private func nativeToolbarTabBar(items: [TabItem], selected: Int) -> some View {
+        ZStack {
+            // 顶部透明渐变遮罩，让滚动到玻璃胶囊下方的表单内容柔和过渡
+            LinearGradient(
+                colors: [
+                    Color(nsColor: .windowBackgroundColor).opacity(0.72),
+                    Color(nsColor: .windowBackgroundColor).opacity(0.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+
+            // 空白标题栏区域支持直接拖拽移动窗口
+            WindowDragArea()
+
+            HStack(spacing: 4) {
+                ForEach(items) { item in
+                    let isSelected = item.id == selected
+                    Button {
+                        controller.selectedSettingsTab = item.id
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 16, weight: .regular))
+                                .frame(height: 20)
+                            Text(item.title)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                        }
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.75))
+                        .frame(minWidth: 74)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 8)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(
+                LiquidGlassBackground(cornerRadius: 22, interactive: true)
+            )
+            .shadow(color: Color.black.opacity(0.10), radius: 10, y: 3)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
+        }
+        .frame(height: 76)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    // MARK: - Safe UUID-Keyed Instance Binding
+
+    private func instanceBinding<T>(_ id: UUID, _ keyPath: WritableKeyPath<LEDInstanceConfig, T>, fallback: T) -> Binding<T> {
+        Binding(
+            get: {
+                controller.config.instances.first(where: { $0.id == id })?[keyPath: keyPath] ?? fallback
+            },
+            set: { newValue in
+                guard let idx = controller.config.instances.firstIndex(where: { $0.id == id }) else { return }
+                controller.config.instances[idx][keyPath: keyPath] = newValue
+            }
+        )
+    }
+
+    // MARK: - Tab 1: Connection (Instance List + Details)
+
+    private func connectionTab(index: Int) -> some View {
+        let selectedInst = controller.config.instances[index]
+        let selectedID = selectedInst.id
+        let canDelete = controller.config.instances.count > 1
+
+        return Form {
+            Section("输出实例（共 \(controller.config.instances.count) 个）") {
+                ForEach(controller.config.instances) { inst in
+                    let isSelected = inst.id == selectedID
+                    let rt = controller.state(for: inst.id)
+                    let hostText = inst.backendKind == .wled
+                        ? "\(inst.wled.host):\(inst.wled.ddpPort)"
+                        : "\(inst.hyperion.host):\(inst.hyperion.flatBufferPort)"
+
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { controller.config.instances.first(where: { $0.id == inst.id })?.isEnabled ?? false },
+                            set: { val in controller.setInstanceEnabled(id: inst.id, enabled: val) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.checkbox)
+
+                        Circle()
+                            .fill(instanceStatusColor(rt.status))
+                            .frame(width: 8, height: 8)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(inst.name)
+                                    .font(.body.weight(isSelected ? .semibold : .regular))
+                                Text(inst.backendKind.shortName)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.15))
+                                    .clipShape(Capsule())
+                            }
+                            HStack(spacing: 6) {
+                                Text(hostText)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                if let ledCount = rt.wledInfo?.ledCount, ledCount > 0 {
+                                    Text("· \(ledCount) 颗灯珠")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        if isSelected {
+                            Text("当前编辑")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+
+                        Button {
+                            controller.beginRenameInstance(inst)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("重命名实例")
+
+                        Button {
+                            controller.removeInstance(id: inst.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(canDelete ? Color.red : Color.secondary.opacity(0.5))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!canDelete)
+                        .help("删除实例")
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isSelected ? Color.accentColor.opacity(0.08) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        controller.config.selectedInstanceID = inst.id
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        controller.presentAddWLEDSheet(autoScan: true)
+                    } label: {
+                        Label("扫描 / 添加 WLED", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+
+                    Menu("更多") {
+                        Button("通过 IP 添加 WLED") {
+                            controller.presentAddWLEDSheet(autoScan: false)
+                        }
+                        Button("新增 Hyperion.ng 实例") {
+                            controller.addInstance(kind: .hyperion)
+                        }
+                        Divider()
+                        Button("复制当前实例") {
+                            controller.duplicateSelectedInstance()
+                        }
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+            }
+
+            Section("实例基本信息") {
+                TextField("实例名称", text: instanceBinding(selectedID, \.name, fallback: selectedInst.name))
+                Picker("输出后端", selection: instanceBinding(selectedID, \.backendKind, fallback: selectedInst.backendKind)) {
+                    ForEach(OutputBackendKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                Toggle("启动 App 时自动开始采集", isOn: $controller.config.autoStartCaptureOnLaunch)
+                Picker("菜单栏图标样式", selection: $controller.config.menuBarIconStyle) {
+                    ForEach(MenuBarIconStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+            }
+
+            if selectedInst.backendKind == .wled {
+                Section("WLED 连接参数（推荐低延迟模式）") {
+                    TextField("WLED 主机 IP / 域名", text: instanceBinding(selectedID, \.wled.host, fallback: selectedInst.wled.host))
+                    HStack(spacing: 16) {
+                        labeledPortField("DDP UDP 端口（默认 4048）", value: instanceBinding(selectedID, \.wled.ddpPort, fallback: selectedInst.wled.ddpPort))
+                        labeledPortField("HTTP 端口（默认 80）", value: instanceBinding(selectedID, \.wled.httpPort, fallback: selectedInst.wled.httpPort))
+                    }
+                }
+            } else {
+                Section("Hyperion.ng 连接参数") {
+                    TextField("主机地址", text: instanceBinding(selectedID, \.hyperion.host, fallback: selectedInst.hyperion.host))
+                    HStack(spacing: 16) {
+                        labeledPortField("FlatBuffers 端口", value: instanceBinding(selectedID, \.hyperion.flatBufferPort, fallback: selectedInst.hyperion.flatBufferPort))
+                        labeledPortField("HTTP/JSON-RPC 端口", value: instanceBinding(selectedID, \.hyperion.httpPort, fallback: selectedInst.hyperion.httpPort))
+                    }
+                    Toggle("使用 HTTPS", isOn: instanceBinding(selectedID, \.hyperion.useHTTPS, fallback: selectedInst.hyperion.useHTTPS))
+                    HStack(spacing: 16) {
+                        TextField("来源名称 (Origin)", text: instanceBinding(selectedID, \.hyperion.origin, fallback: selectedInst.hyperion.origin))
+                        labeledNumberField(
+                            "优先级 (Priority)",
+                            value: Binding(
+                                get: { Int(controller.config.instances.first(where: { $0.id == selectedID })?.hyperion.priority ?? selectedInst.hyperion.priority) },
+                                set: { val in
+                                    guard let idx = controller.config.instances.firstIndex(where: { $0.id == selectedID }) else { return }
+                                    controller.config.instances[idx].hyperion.priority = Int32(val)
+                                }
+                            ),
+                            minValue: 0,
+                            maxValue: 254
+                        )
+                    }
+                    SecureField("Auth Token（可选）", text: instanceBinding(selectedID, \.hyperion.authToken, fallback: selectedInst.hyperion.authToken))
+                }
+            }
+
+            Section("配置备份与迁移") {
+                HStack(spacing: 10) {
+                    Button {
+                        presentExportConfigPanel()
+                    } label: {
+                        Label("导出配置…", systemImage: "square.and.arrow.up")
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        presentImportConfigPanel()
+                    } label: {
+                        Label("导入配置…", systemImage: "square.and.arrow.down")
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    if let msg = controller.configBackupMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(controller.configBackupIsError ? .red : .green)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Text("将全部实例、灯珠布局、起止黑名单、校色与黑边参数导出为 JSON 文件，重装后可直接导入恢复。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("测试并读取设备信息") {
+                    let id = controller.config.instances[index].id
+                    Task { await controller.refreshDeviceInfo(for: id) }
+                }
+                Spacer()
+                Button("应用并重启采集") {
+                    Task {
+                        if controller.isCapturing {
+                            await controller.restartCapture()
+                        } else {
+                            await controller.startCapture()
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func presentExportConfigPanel() {
+        let panel = NSSavePanel()
+        panel.title = "导出 WGlow 配置"
+        panel.nameFieldStringValue = "WGlow-config.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            controller.exportConfig(to: url)
+        }
+    }
+
+    private func presentImportConfigPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "导入 WGlow 配置"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if panel.runModal() == .OK, let url = panel.url {
+            controller.importConfig(from: url)
+        }
+    }
+
+    private func instanceStatusColor(_ status: ConnectionStatus) -> Color {
+        switch status {
+        case .connected: return .green
+        case .connecting: return .orange
+        case .failed: return .red
+        case .disconnected: return .secondary
+        }
+    }
+
+    // MARK: - Tab 2: WLED Layout + Preview
+
+    private func layoutTab(index: Int) -> some View {
+        let layout = controller.config.instances[index].wled.layout
+        let instID = controller.config.instances[index].id
+        let reportedLEDs = controller.state(for: instID).wledInfo?.ledCount ?? 0
+        let totalLEDs = max(1, layout.totalLEDs)
+        let isLocatingEdges = controller.locatingInstanceID == instID && controller.locatorMode == .edges
+        let isCornerWizard = controller.locatingInstanceID == instID && controller.locatorMode == .cornerWizard
+        let ringCount = controller.cornerWizardRingCount(for: layout)
+
+        return Form {
+            Section("点击画面上的任意灯珠设置起始位置（映射 \(layout.totalLEDs) 颗 · 硬件 \(layout.outputLEDCount) 颗 · 偏移 \(layout.normalizedStartOffset)）") {
+                LEDLayoutPreview(
+                    layout: layout,
+                    isLocating: isLocatingEdges || isCornerWizard,
+                    isCornerWizard: isCornerWizard,
+                    cursorIndex: controller.cornerWizardCursor
+                ) { newBaseIndex in
+                    controller.config.instances[index].wled.layout.startOffset = newBaseIndex
+                }
+                .frame(height: 190)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+
+                HStack(spacing: 10) {
+                    legendDot(.red, text: "上")
+                    legendDot(.green, text: "右")
+                    legendDot(.blue, text: "下")
+                    legendDot(.yellow, text: "左")
+                    legendDot(.white, text: "#0 闪白", bordered: true)
+                    Spacer()
+                    Button(isCornerWizard ? "退出向导" : "四角向导") {
+                        controller.toggleCornerWizard(for: instID)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .tint(isCornerWizard ? .orange : .accentColor)
+                    Button(isLocatingEdges ? "停止定位" : "四边分色定位") {
+                        controller.toggleStartLEDLocator(for: instID)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(isLocatingEdges ? .orange : .accentColor)
+                }
+
+                if isCornerWizard {
+                    cornerWizardPanel(instID: instID, layout: layout, ringCount: ringCount)
+                }
+
+                HStack(spacing: 8) {
+                    Text("起始偏移")
+                        .frame(width: 60, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { Double(controller.config.instances[index].wled.layout.normalizedStartOffset) },
+                            set: { controller.config.instances[index].wled.layout.startOffset = Int($0.rounded()) }
+                        ),
+                        in: 0...Double(max(0, totalLEDs - 1)),
+                        step: 1
+                    )
+                    Stepper(
+                        "\(layout.normalizedStartOffset)",
+                        value: Binding(
+                            get: { controller.config.instances[index].wled.layout.normalizedStartOffset },
+                            set: { val in
+                                let wrapped = ((val % totalLEDs) + totalLEDs) % totalLEDs
+                                controller.config.instances[index].wled.layout.startOffset = wrapped
+                            }
+                        ),
+                        in: -1...totalLEDs
+                    )
+                    .frame(width: 78)
+                    Button("归零") {
+                        controller.config.instances[index].wled.layout.startOffset = 0
+                    }
+                    .controlSize(.small)
+                    .disabled(layout.normalizedStartOffset == 0)
+                }
+
+                if reportedLEDs > 0 && reportedLEDs != layout.outputLEDCount {
+                    Text("提示：WLED 设备上报灯珠数为 \(reportedLEDs) 颗，当前硬件输出灯珠数为 \(layout.outputLEDCount) 颗，请核对。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section("四边灯珠数量与走向（修改即时生效）") {
+                HStack(spacing: 16) {
+                    labeledNumberField("上 (Top)", value: $controller.config.instances[index].wled.layout.topCount)
+                    labeledNumberField("下 (Bottom)", value: $controller.config.instances[index].wled.layout.bottomCount)
+                }
+                HStack(spacing: 16) {
+                    labeledNumberField("左 (Left)", value: $controller.config.instances[index].wled.layout.leftCount)
+                    labeledNumberField("右 (Right)", value: $controller.config.instances[index].wled.layout.rightCount)
+                }
+                Picker("基准起点角落", selection: Binding(
+                    get: { controller.config.instances[index].wled.layout.startCorner },
+                    set: {
+                        controller.config.instances[index].wled.layout.startCorner = $0
+                        controller.config.instances[index].wled.layout.startOffset = 0
+                    }
+                )) {
+                    ForEach(WLEDStartCorner.allCases) { corner in
+                        Text(corner.displayName).tag(corner)
+                    }
+                }
+                Toggle("顺时针走向", isOn: $controller.config.instances[index].wled.layout.clockwise)
+                sliderRow("水平深度(上下)", value: $controller.config.instances[index].wled.layout.hDepthRatio, range: 0.02...0.30, format: "%.2f")
+                sliderRow("垂直深度(左右)", value: $controller.config.instances[index].wled.layout.vDepthRatio, range: 0.02...0.30, format: "%.2f")
+            }
+
+            Section("硬件灯珠数与黑名单（对应 hyperion.ng ledBlacklist）") {
+                HStack(spacing: 12) {
+                    labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount)
+                    labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart)
+                    labeledNumberField("黑名单数量", value: $controller.config.instances[index].wled.layout.blacklistCount)
+                }
+                if layout.leadingBlacklistCount > 0 {
+                    HStack(spacing: 8) {
+                        Text("前置屏蔽（向导记录）：0..\(layout.leadingBlacklistCount - 1)（共 \(layout.leadingBlacklistCount) 颗）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("清除") {
+                            controller.config.instances[index].wled.layout.leadingBlacklistCount = 0
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                Text("当前从原 hyperion.ng 复制的配置为：映射 96 颗 + 末尾黑名单 24 颗（96..119 保持熄灭）= 硬件 120 颗。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func cornerWizardPanel(instID: UUID, layout: WLEDLayoutConfig, ringCount: Int) -> some View {
+        let maxIdx = max(0, ringCount - 1)
+        let clampedCursor = max(0, min(maxIdx, controller.cornerWizardCursor))
+        let cornerOrder: [WLEDStartCorner] = [.topLeft, .topRight, .bottomRight, .bottomLeft]
+        let nextCorner = cornerOrder.first { controller.cornerWizardCorners[$0] == nil }
+        let previewResult = controller.previewCornerWizardResult(for: layout)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("游标灯珠")
+                    .font(.caption.weight(.medium))
+                    .frame(width: 56, alignment: .leading)
+                Slider(
+                    value: Binding(
+                        get: { Double(clampedCursor) },
+                        set: { controller.cornerWizardCursor = Int($0.rounded()) }
+                    ),
+                    in: 0...Double(maxIdx),
+                    step: 1
+                )
+                Stepper(
+                    "\(clampedCursor)",
+                    value: Binding(
+                        get: { clampedCursor },
+                        set: { controller.cornerWizardCursor = max(0, min(maxIdx, $0)) }
+                    ),
+                    in: 0...maxIdx
+                )
+                .frame(width: 78)
+                Text("/ \(maxIdx)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Text("有效范围(可选)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                let startLabel = controller.cornerWizardActiveStart.map { "起点: \($0)" } ?? "起点(可选)"
+                Button(startLabel) {
+                    if controller.cornerWizardActiveStart == clampedCursor {
+                        controller.clearActiveStart()
+                    } else {
+                        controller.recordActiveStart(for: instID)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .tint(controller.cornerWizardActiveStart != nil ? .orange : .secondary)
+                .help("例如从第 3 颗（索引 2）开始，则前面的 0..1 自动进入黑名单（再次点击取消）")
+
+                let endLabel = controller.cornerWizardActiveEnd.map { "终点: \($0)" } ?? "终点(可选)"
+                Button(endLabel) {
+                    if controller.cornerWizardActiveEnd == clampedCursor {
+                        controller.clearActiveEnd()
+                    } else {
+                        controller.recordActiveEnd(for: instID)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .tint(controller.cornerWizardActiveEnd != nil ? .orange : .secondary)
+                .help("如果灯带过长与前端重叠，把白灯停在重叠前最后一颗后点此记录（再次点击取消）")
+                Spacer()
+            }
+
+            HStack(spacing: 6) {
+                ForEach(cornerOrder) { corner in
+                    let recorded = controller.cornerWizardCorners[corner]
+                    let isNext = corner == nextCorner
+                    let label = recorded.map { "\(corner.displayName): \($0)" } ?? corner.displayName
+                    Button(label) {
+                        controller.recordCorner(corner, for: instID)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .tint(recorded != nil ? .green : (isNext ? .accentColor : .secondary))
+                    .frame(maxWidth: .infinity)
+                }
+            }
+
+            HStack(spacing: 8) {
+                if let res = previewResult {
+                    switch res {
+                    case .success(let calc):
+                        let blParts: [String] = {
+                            var parts: [String] = []
+                            if calc.leadingBlacklistCount > 0 {
+                                parts.append("前置黑名单 0..\(calc.leadingBlacklistCount - 1)")
+                            }
+                            if calc.blacklistCount > 0 {
+                                let end = calc.blacklistStart + calc.blacklistCount - 1
+                                let prefix = calc.autoTrimmedExcess > 0 ? "自动黑名单" : "黑名单"
+                                parts.append("\(prefix) \(calc.blacklistStart)..\(end)")
+                            }
+                            return parts
+                        }()
+                        let blText = blParts.isEmpty ? "" : " · " + blParts.joined(separator: " / ")
+                        Text("\(calc.clockwise ? "顺时针" : "逆时针") · 上\(calc.topCount)/右\(calc.rightCount)/下\(calc.bottomCount)/左\(calc.leftCount) · 偏移 \(calc.startOffset)\(blText)")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    case .failure(let err):
+                        Text(err.localizedDescription)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } else if let errText = controller.cornerWizardError {
+                    Text(errText)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    Text("记录四角自动识别多余灯珠；也可用上方「起点 / 终点」手动限定有效范围（0..\(maxIdx)）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("重置") {
+                    controller.resetCornerWizard()
+                }
+                .controlSize(.small)
+                .disabled(controller.cornerWizardCorners.isEmpty && controller.cornerWizardActiveStart == nil && controller.cornerWizardActiveEnd == nil)
+                Button("应用并四边预览") {
+                    controller.applyCornerWizard(for: instID)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled({
+                    if case .success = previewResult { return false }
+                    return true
+                }())
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func legendDot(_ color: Color, text: String, bordered: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .overlay(Circle().stroke(bordered ? Color.secondary.opacity(0.7) : Color.clear, lineWidth: 1))
+                .frame(width: 8, height: 8)
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Tab 3: Color LUT & Smoothing
+
+    private func colorAndSmoothingTab(index: Int) -> some View {
+        Form {
+            Section("色彩校准（预计算 LUT 查表，修改即时生效）") {
+                sliderRow("亮度", value: $controller.config.instances[index].calibration.brightness, range: 0.05...1.0, format: "%.2f")
+                sliderRow("饱和度", value: $controller.config.instances[index].calibration.saturation, range: 0.0...2.5, format: "%.2f")
+                sliderRow("Gamma R", value: $controller.config.instances[index].calibration.gammaRed, range: 0.5...4.0, format: "%.2f")
+                sliderRow("Gamma G", value: $controller.config.instances[index].calibration.gammaGreen, range: 0.5...4.0, format: "%.2f")
+                sliderRow("Gamma B", value: $controller.config.instances[index].calibration.gammaBlue, range: 0.5...4.0, format: "%.2f")
+                sliderRow("白平衡 R", value: $controller.config.instances[index].calibration.gainRed, range: 0.2...1.5, format: "%.2f")
+                sliderRow("白平衡 G", value: $controller.config.instances[index].calibration.gainGreen, range: 0.2...1.5, format: "%.2f")
+                sliderRow("白平衡 B", value: $controller.config.instances[index].calibration.gainBlue, range: 0.2...1.5, format: "%.2f")
+                HStack {
+                    Text("暗部阈值: \(controller.config.instances[index].calibration.blackThreshold)")
+                        .frame(width: 96, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { Double(controller.config.instances[index].calibration.blackThreshold) },
+                            set: { controller.config.instances[index].calibration.blackThreshold = UInt8($0.rounded()) }
+                        ),
+                        in: 0...30,
+                        step: 1
+                    )
+                }
+            }
+
+            Section("时间无关平滑引擎") {
+                Toggle("启用平滑过渡", isOn: $controller.config.instances[index].smoothing.enabled)
+                if controller.config.instances[index].smoothing.enabled {
+                    sliderRow("过渡时间(ms)", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f")
+                    sliderRow("输出频率(Hz)", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f")
+                }
+                HStack {
+                    Text("归零阈值: \(controller.config.instances[index].smoothing.minOutputValue)")
+                        .frame(width: 96, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { Double(controller.config.instances[index].smoothing.minOutputValue) },
+                            set: { controller.config.instances[index].smoothing.minOutputValue = UInt8($0.rounded()) }
+                        ),
+                        in: 0...20,
+                        step: 1
+                    )
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 4: Capture & BlackBorder
+
+    private func captureTab(index: Int) -> some View {
+        Form {
+            Section("ScreenCaptureKit 采集（同参数多实例共享同一路流）") {
+                HStack {
+                    if controller.displays.isEmpty {
+                        Text("未检测到显示器（请确认已授权屏幕录制）")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("目标显示器", selection: Binding(
+                            get: { controller.config.instances[index].capture.displayID ?? controller.displays.first?.id ?? 0 },
+                            set: { controller.config.instances[index].capture.displayID = $0 }
+                        )) {
+                            ForEach(controller.displays) { d in
+                                Text(d.displayName).tag(d.id)
+                            }
+                        }
+                    }
+                    Button("刷新") {
+                        Task { await controller.refreshDisplays() }
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    labeledNumberField("目标宽", value: $controller.config.instances[index].capture.targetWidth, minValue: 16, maxValue: 640)
+                    labeledNumberField("目标高", value: $controller.config.instances[index].capture.targetHeight, minValue: 9, maxValue: 360)
+                    Stepper("FPS: \(controller.config.instances[index].capture.maxFPS)", value: $controller.config.instances[index].capture.maxFPS, in: 5...60, step: 5)
+                }
+                Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
+            }
+
+            Section("黑边检测（多帧防抖）与 GPU 硬件裁剪") {
+                Toggle("启用黑边检测", isOn: $controller.config.instances[index].capture.blackBorder.enabled)
+                if controller.config.instances[index].capture.blackBorder.enabled {
+                    HStack {
+                        Text("黑边阈值: \(controller.config.instances[index].capture.blackBorder.threshold)")
+                            .frame(width: 96, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { Double(controller.config.instances[index].capture.blackBorder.threshold) },
+                                set: { controller.config.instances[index].capture.blackBorder.threshold = UInt8($0.rounded()) }
+                            ),
+                            in: 0...50,
+                            step: 1
+                        )
+                    }
+                    HStack {
+                        Stepper(
+                            "确认帧数: \(controller.config.instances[index].capture.blackBorder.consistentFrameCount)",
+                            value: $controller.config.instances[index].capture.blackBorder.consistentFrameCount,
+                            in: 1...120
+                        )
+                        Stepper(
+                            "宽容帧数: \(controller.config.instances[index].capture.blackBorder.maxInconsistentCount)",
+                            value: $controller.config.instances[index].capture.blackBorder.maxInconsistentCount,
+                            in: 0...30
+                        )
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    labeledNumberField("上裁剪(px)", value: $controller.config.instances[index].capture.crop.top, minValue: 0, maxValue: 2000, fieldWidth: 56)
+                    labeledNumberField("下裁剪(px)", value: $controller.config.instances[index].capture.crop.bottom, minValue: 0, maxValue: 2000, fieldWidth: 56)
+                    labeledNumberField("左裁剪(px)", value: $controller.config.instances[index].capture.crop.left, minValue: 0, maxValue: 2000, fieldWidth: 56)
+                    labeledNumberField("右裁剪(px)", value: $controller.config.instances[index].capture.crop.right, minValue: 0, maxValue: 2000, fieldWidth: 56)
+                }
+                Text("手动裁剪直接通过 SCStreamConfiguration.sourceRect 由 GPU 硬件完成。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("系统权限与登录项") {
+                HStack {
+                    Text(controller.hasPermission ? "屏幕录制权限：已授权" : "屏幕录制权限：未授权")
+                        .foregroundStyle(controller.hasPermission ? .green : .orange)
+                    Spacer()
+                    Button("打开系统设置") {
+                        controller.requestPermissionAndOpenSettings()
+                    }
+                }
+                Toggle("开机自启（打包为 .app 后生效）", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.applyLaunchAtLogin($0) }
+                ))
+                .disabled(!LaunchAtLoginManager.isBundledApp)
+            }
+
+            HStack {
+                Spacer()
+                if controller.isCapturing {
+                    Button("重启采集应用新参数") {
+                        Task { await controller.restartCapture() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 5: Device & Effects (WLED JSON API / Hyperion JSON-RPC)
+
+    private func deviceControlTab(index: Int) -> some View {
+        let inst = controller.config.instances[index]
+        let st = controller.state(for: inst.id)
+
+        return Form {
+            Section {
+                HStack {
+                    if inst.backendKind == .wled, let info = st.wledInfo {
+                        Text("\(info.name) · v\(info.version) · \(info.ledCount) LEDs")
+                            .font(.caption)
+                    } else if inst.backendKind == .hyperion, let info = st.hyperionInfo {
+                        Text("Hyperion \(info.version ?? "-") · \(info.hostname ?? "-")")
+                            .font(.caption)
+                    } else {
+                        Text("尚未读取设备信息")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("刷新") {
+                        Task { await controller.refreshDeviceInfo(for: inst.id) }
+                    }
+                    Button("打开 Web UI") {
+                        controller.openWebUI(for: inst.id)
+                    }
+                }
+                if let err = st.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if inst.backendKind == .wled {
+                if let info = st.wledInfo {
+                    Section("WLED 硬件控制") {
+                        HStack {
+                            Button(info.isOn ? "关闭灯带" : "打开灯带") {
+                                Task { await controller.setWLEDPower(id: inst.id, on: !info.isOn) }
+                            }
+                            Button("恢复实时流光溢彩") {
+                                Task { await controller.resumeLiveStream(id: inst.id) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        HStack {
+                            Text("硬件亮度: \(info.brightness)")
+                                .frame(width: 96, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(info.brightness) },
+                                    set: { val in
+                                        Task { await controller.setWLEDBrightness(id: inst.id, brightness: Int(val.rounded())) }
+                                    }
+                                ),
+                                in: 1...255,
+                                step: 1
+                            )
+                        }
+                    }
+
+                    if !info.effects.isEmpty {
+                        Section("WLED 内置特效（共 \(info.effects.count) 个，切换时暂停 DDP 推流）") {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], spacing: 6) {
+                                ForEach(info.effects.prefix(40)) { eff in
+                                    Button(eff.name) {
+                                        Task { await controller.triggerWLEDEffect(id: inst.id, effectID: eff.id) }
+                                    }
+                                    .controlSize(.small)
+                                    .buttonStyle(.bordered)
+                                    .tint(info.currentEffectID == eff.id && st.isPausedForOverride ? .accentColor : .secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let info = st.hyperionInfo {
+                Section("Hyperion 组件开关") {
+                    ForEach(info.components) { comp in
+                        Toggle(comp.displayName, isOn: Binding(
+                            get: { comp.enabled },
+                            set: { val in
+                                Task { await controller.setHyperionComponent(id: inst.id, component: comp.name, enabled: val) }
+                            }
+                        ))
+                    }
+                }
+                Section("Hyperion 色彩校准") {
+                    sliderRow(
+                        "亮度 (%)",
+                        value: Binding(
+                            get: { Double(controller.hyperionAdjustmentDraft.brightness) },
+                            set: { controller.hyperionAdjustmentDraft.brightness = Int($0.rounded()) }
+                        ),
+                        range: 0...100,
+                        format: "%.0f"
+                    )
+                    sliderRow("Gamma R", value: $controller.hyperionAdjustmentDraft.gammaRed, range: 0.5...4.0, format: "%.2f")
+                    sliderRow("Gamma G", value: $controller.hyperionAdjustmentDraft.gammaGreen, range: 0.5...4.0, format: "%.2f")
+                    sliderRow("Gamma B", value: $controller.hyperionAdjustmentDraft.gammaBlue, range: 0.5...4.0, format: "%.2f")
+                    sliderRow("饱和度", value: $controller.hyperionAdjustmentDraft.saturationGain, range: 0.0...3.0, format: "%.2f")
+                    HStack {
+                        Spacer()
+                        Button("下发校准") {
+                            let adj = controller.hyperionAdjustmentDraft
+                            Task { await controller.applyHyperionAdjustment(id: inst.id, adjustment: adj) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func labeledPortField(_ title: String, value: Binding<UInt16>) -> some View {
+        labeledNumberField(
+            title,
+            value: Binding(
+                get: { Int(value.wrappedValue) },
+                set: { value.wrappedValue = UInt16(max(1, min(65535, $0))) }
+            ),
+            minValue: 1,
+            maxValue: 65535,
+            fieldWidth: 68
+        )
+    }
+
+    private func labeledNumberField(
+        _ title: String,
+        value: Binding<Int>,
+        minValue: Int = 0,
+        maxValue: Int = 4096,
+        fieldWidth: CGFloat = 68
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            EditableIntField(value: value, minValue: minValue, maxValue: maxValue)
+                .frame(width: fieldWidth, height: 22)
+        }
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, format: String) -> some View {
+        HStack {
+            Text(title)
+                .frame(width: 96, alignment: .leading)
+            Slider(value: value, in: range)
+            Text(String(format: format, value.wrappedValue))
+                .monospacedDigit()
+                .frame(width: 44, alignment: .trailing)
+        }
+    }
+}
+
+/// 可彻底清空并重新输入的原生整数输入框（修复 SwiftUI `TextField(value:format:.number)` 无法删空最后一位的问题）。
+private struct EditableIntField: NSViewRepresentable {
+    @Binding var value: Int
+    var minValue: Int = 0
+    var maxValue: Int = 4096
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let tf = NSTextField()
+        tf.alignment = .right
+        tf.bezelStyle = .roundedBezel
+        tf.isBezeled = true
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.focusRingType = .default
+        tf.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        tf.stringValue = String(value)
+        tf.delegate = context.coordinator
+        return tf
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        // 正在编辑时绝不强行覆盖文本，允许用户彻底清空后重新输入
+        if nsView.currentEditor() == nil {
+            let formatted = String(value)
+            if nsView.stringValue != formatted {
+                nsView.stringValue = formatted
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: EditableIntField
+
+        init(_ parent: EditableIntField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            let raw = tf.stringValue
+            // 仅保留数字（支持清空为空字符串）
+            let filtered = raw.filter { $0.isNumber }
+            if filtered != raw {
+                tf.stringValue = filtered
+            }
+            if filtered.isEmpty {
+                return
+            }
+            if let parsed = Int(filtered) {
+                let clamped = max(parent.minValue, min(parent.maxValue, parsed))
+                if parent.value != clamped {
+                    parent.value = clamped
+                }
+            }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            let filtered = tf.stringValue.filter { $0.isNumber }
+            let finalValue: Int
+            if let parsed = Int(filtered) {
+                finalValue = max(parent.minValue, min(parent.maxValue, parsed))
+            } else {
+                finalValue = max(parent.minValue, min(parent.maxValue, parent.value))
+            }
+            parent.value = finalValue
+            tf.stringValue = String(finalValue)
+        }
+    }
+}
+
+/// 交互式灯珠布局预览：绘制每颗灯珠的真实顺序与四边分色，支持点击任意灯珠直接设为 #0 起点。
+struct LEDLayoutPreview: View {
+    let layout: WLEDLayoutConfig
+    let isLocating: Bool
+    var isCornerWizard: Bool = false
+    var cursorIndex: Int = 0
+    let onSelectStartBaseIndex: (Int) -> Void
+
+    var body: some View {
+        let positions = WLEDDDPProtocol.orderedLEDPositions(layout: layout)
+        let physIndices = WLEDDDPProtocol.activePhysicalIndices(layout: layout)
+        GeometryReader { geo in
+            let padX: CGFloat = 34
+            let padY: CGFloat = 24
+            let rectW = max(80, geo.size.width - padX * 2)
+            let rectH = max(56, geo.size.height - padY * 2)
+            let x0 = padX
+            let y0 = padY
+            let dotSize: CGFloat = positions.count > 140 ? 5.5 : 7.0
+
+            ZStack {
+                // 屏幕框
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.secondary.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.45), lineWidth: 1.5))
+                    .frame(width: rectW, height: rectH)
+                    .position(x: x0 + rectW / 2, y: y0 + rectH / 2)
+
+                // 四边数量标注
+                Text("上 \(layout.topCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .position(x: x0 + rectW / 2, y: y0 - 14)
+                Text("下 \(layout.bottomCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .position(x: x0 + rectW / 2, y: y0 + rectH + 14)
+                Text("左 \(layout.leftCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .position(x: x0 - 20, y: y0 + rectH / 2)
+                Text("右 \(layout.rightCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .position(x: x0 + rectW + 20, y: y0 + rectH / 2)
+
+                // 中心状态说明
+                VStack(spacing: 3) {
+                    Text(layout.clockwise ? "↻ 顺时针" : "↺ 逆时针")
+                        .font(.caption.weight(.semibold))
+                    Text("起点：\(layout.startCorner.displayName)  ·  偏移 \(layout.normalizedStartOffset)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(statusHint)
+                        .font(.caption2)
+                        .foregroundStyle(isLocating ? .orange : .secondary)
+                }
+                .position(x: x0 + rectW / 2, y: y0 + rectH / 2)
+
+                // 逐颗可点击灯珠
+                ForEach(Array(positions.enumerated()), id: \.offset) { orderIdx, pos in
+                    let pt = CGPoint(
+                        x: x0 + CGFloat(pos.x) * rectW,
+                        y: y0 + CGFloat(pos.y) * rectH
+                    )
+                    let isStart = orderIdx == 0
+                    let physIdx = orderIdx < physIndices.count ? physIndices[orderIdx] : nil
+                    let isCursor = isCornerWizard && physIdx == cursorIndex
+                    let isUnmapped = physIdx == nil
+                    let isBoundary = pos.edgeCount >= 2 && (pos.indexInEdge == 0 || pos.indexInEdge == pos.edgeCount - 1)
+                    let size: CGFloat = isCursor ? 14 : (isStart ? 13 : (isBoundary ? 8.5 : dotSize))
+
+                    Circle()
+                        .fill(dotColor(pos: pos, isCursor: isCursor, isBlacklisted: isUnmapped))
+                        .frame(width: size, height: size)
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    isCursor ? Color.primary : (isStart ? Color.white : Color.clear),
+                                    lineWidth: (isCursor || isStart) ? 1.8 : 0
+                                )
+                        )
+                        .shadow(color: isCursor ? Color.white.opacity(0.9) : (isStart ? edgeColor(pos.edge).opacity(0.75) : .clear), radius: 4)
+                        .contentShape(Circle().inset(by: -5))
+                        .onTapGesture {
+                            onSelectStartBaseIndex(pos.baseIndex)
+                        }
+                        .help(physIdx.map { "物理 #\($0)（点击设为起点）" } ?? "未映射（黑名单或超出硬件总数）")
+                        .position(pt)
+                }
+            }
+        }
+    }
+
+    private var statusHint: String {
+        if isCornerWizard {
+            return "四角向导：灯带上白灯位于物理 #\(cursorIndex)"
+        }
+        if isLocating {
+            return "四边分色定位中（上红 / 右绿 / 下蓝 / 左黄，#0 闪白）"
+        }
+        return "点击边框上的任意圆点切换 #0 起点"
+    }
+
+    private func edgeColor(_ edge: WLEDDDPProtocol.Edge) -> Color {
+        switch edge {
+        case .top: return .red
+        case .right: return .green
+        case .bottom: return .blue
+        case .left: return .yellow
+        }
+    }
+
+    private func dotColor(pos: WLEDDDPProtocol.LEDPosition, isCursor: Bool, isBlacklisted: Bool) -> Color {
+        if isCursor { return .white }
+        if isBlacklisted { return Color.secondary.opacity(0.18) }
+        return edgeColor(pos.edge)
+    }
+}
+
+/// 添加 WLED 实例弹窗：同时支持局域网自动扫描（mDNS + 网段探测）与手动 IP 添加。
+struct AddWLEDInstanceSheet: View {
+    @ObservedObject var controller: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("添加 WLED 灯带实例")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    controller.startWLEDScan()
+                } label: {
+                    Label(controller.isScanningWLED ? "扫描中…" : "重新扫描", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(controller.isScanningWLED)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("局域网发现的 WLED 设备")
+                        .font(.subheadline.weight(.medium))
+                    if controller.isScanningWLED {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Spacer()
+                    if !controller.discoveredWLEDDevices.isEmpty {
+                        Text("发现 \(controller.discoveredWLEDDevices.count) 台")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Group {
+                    if controller.discoveredWLEDDevices.isEmpty {
+                        Text(controller.isScanningWLED
+                             ? "正在扫描局域网中的 WLED 控制器（mDNS + 子网探测）…"
+                             : "未扫描到 WLED 设备，可在下方直接通过 IP 添加，或确认设备与电脑处于同一局域网。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 108, alignment: .center)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 6) {
+                                ForEach(controller.discoveredWLEDDevices) { device in
+                                    let exists = controller.existingWLEDInstance(host: device.host, ddpPort: device.ddpPort) != nil
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "light.strip.2")
+                                            .foregroundStyle(exists ? Color.secondary : Color.accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(device.name)
+                                                    .font(.body.weight(.medium))
+                                                    .foregroundStyle(exists ? .secondary : .primary)
+                                                if exists {
+                                                    Text("已添加")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.secondary.opacity(0.15))
+                                                        .clipShape(Capsule())
+                                                }
+                                            }
+                                            Text("\(device.host)  ·  \(device.ledCount > 0 ? "\(device.ledCount) 颗灯珠" : "灯珠未知")  ·  v\(device.version)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if !exists {
+                                            Button("添加") {
+                                                controller.addWLEDInstance(from: device)
+                                            }
+                                            .controlSize(.small)
+                                            .buttonStyle(.borderedProminent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color.secondary.opacity(0.08))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                            }
+                            .padding(6)
+                        }
+                        .frame(height: 150)
+                    }
+                }
+                .background(Color.secondary.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("通过 IP / 域名手动添加")
+                    .font(.subheadline.weight(.medium))
+
+                HStack(spacing: 10) {
+                    TextField("例如 192.168.2.31 或 wled.local", text: $controller.manualWLEDHost)
+                        .textFieldStyle(.roundedBorder)
+                    Button("测试连接") {
+                        controller.probeManualWLED()
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isProbingManualWLED || controller.manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                HStack(spacing: 16) {
+                    HStack(spacing: 6) {
+                        Text("DDP 端口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        EditableIntField(
+                            value: Binding(
+                                get: { Int(controller.manualWLEDDDPPort) },
+                                set: { controller.manualWLEDDDPPort = UInt16(max(1, min(65535, $0))) }
+                            ),
+                            minValue: 1,
+                            maxValue: 65535
+                        )
+                        .frame(width: 68, height: 22)
+                    }
+                    HStack(spacing: 6) {
+                        Text("HTTP 端口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        EditableIntField(
+                            value: Binding(
+                                get: { Int(controller.manualWLEDHTTPPort) },
+                                set: { controller.manualWLEDHTTPPort = UInt16(max(1, min(65535, $0))) }
+                            ),
+                            minValue: 1,
+                            maxValue: 65535
+                        )
+                        .frame(width: 68, height: 22)
+                    }
+                    Spacer()
+                }
+
+                let trimmedManualHost = controller.manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                let duplicateInstance = controller.existingWLEDInstance(host: trimmedManualHost, ddpPort: controller.manualWLEDDDPPort)
+
+                if let dup = duplicateInstance {
+                    Text("已存在相同地址的实例「\(dup.name)」（\(trimmedManualHost):\(controller.manualWLEDDDPPort)），不能重复添加。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if controller.isProbingManualWLED {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在检测 WLED 设备…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let info = controller.manualWLEDProbeResult {
+                    Text("已连接：\(info.name)（\(info.ledCount) 颗灯珠 · v\(info.version)）")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else if let err = controller.manualWLEDError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            HStack {
+                Button("取消") {
+                    controller.dismissAddWLEDSheet()
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("通过 IP 添加") {
+                    controller.addManualWLEDInstance()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    controller.manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || controller.existingWLEDInstance(host: controller.manualWLEDHost, ddpPort: controller.manualWLEDDDPPort) != nil
+                )
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+    }
+}
+
+/// 实例重命名弹窗
+struct RenameInstanceSheet: View {
+    @ObservedObject var controller: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("重命名实例")
+                .font(.headline)
+
+            TextField("请输入新的实例名称", text: $controller.renameDraft)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Button("取消") {
+                    controller.cancelRenameInstance()
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("保存") {
+                    controller.commitRenameInstance()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(controller.renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 340)
+    }
+}
+
+/// 原生 macOS 26/27 液态玻璃背景（`NSGlassEffectView` + `effectIsInteractive`），macOS 14–15 自动回退到半透明材质。
+struct LiquidGlassBackground: NSViewRepresentable {
+    var cornerRadius: CGFloat = 18
+    var interactive: Bool = false
+
+    func makeNSView(context: Context) -> NSView {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = cornerRadius
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = interactive
+            }
+            return glass
+        }
+        let visual = NSVisualEffectView()
+        visual.material = .hudWindow
+        visual.blendingMode = .withinWindow
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.layer?.cornerRadius = cornerRadius
+        visual.layer?.masksToBounds = true
+        return visual
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if #available(macOS 26.0, *), let glass = nsView as? NSGlassEffectView {
+            glass.cornerRadius = cornerRadius
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = interactive
+            }
+        } else if let visual = nsView as? NSVisualEffectView {
+            visual.layer?.cornerRadius = cornerRadius
+        }
+    }
+}
+
+/// 允许在透明标题栏的空白区域直接拖动移动窗口。
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DraggableNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DraggableNSView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+}
