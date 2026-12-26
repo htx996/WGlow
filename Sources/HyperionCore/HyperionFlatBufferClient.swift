@@ -46,6 +46,8 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
     private var awaiting: Request?
     private var clearRequested = false
     private var pendingFrame: Frame?
+    private var manualFrame: Frame?
+    private var latestScreen: Frame?
     private var lastPacket: Data?
     private var lastSendTime = -Double.infinity
     private var receiveBuffer = Data()
@@ -61,7 +63,7 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
     public init() {}
 
     public func start(config: HyperionServerConfig) {
-        queue.async {
+        queue.async { [self] in
             self.stopInternal(clearPriority: false)
             guard (100...199).contains(config.priority), config.flatBufferPort != 0 else {
                 self.onStatusChanged?(.failed("Hyperion 优先级必须在 100...199，且端口有效"))
@@ -106,6 +108,8 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
         keepaliveTimer?.cancel()
         keepaliveTimer = nil
         pendingFrame = nil
+        latestScreen = nil
+        manualFrame = nil
         lastPacket = nil
         clearRequested = false
         awaiting = nil
@@ -144,9 +148,29 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
             return mailboxFrame
         }
         guard isRunning, let frame else { return }
+        latestScreen = frame
+        guard manualFrame == nil else { return }
         if pendingFrame != nil { onFrameDropped?() }
         pendingFrame = frame
         pump()
+    }
+
+    /// Use the same registered FlatBuffer input for a local color hold.
+    /// Continue caching the screen, and restore the latest frame on release.
+    func holdColor(_ color: [UInt8]?) {
+        queue.async { [weak self] in
+            guard let self, self.isRunning else { return }
+            if let color, color.count == 3 {
+                self.manualFrame = Frame(rgb: Data(color), width: 1, height: 1)
+            } else {
+                guard self.manualFrame != nil else { return }
+                self.manualFrame = nil
+            }
+            self.lastPacket = nil
+            self.pendingFrame = self.manualFrame ?? self.latestScreen
+            if self.pendingFrame == nil { self.clearRequested = true }
+            self.pump()
+        }
     }
 
     /// Clear 会取消服务端注册。必须等待 Clear 回复并重新 Register 后才恢复发送。

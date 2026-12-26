@@ -241,3 +241,213 @@ struct PipelineRegressionTests {
         #expect(try AppConfig.importJSONData(config.exportJSONData()) == config)
     }
 }
+
+@Suite("Precision and coordinated output")
+struct PrecisionOutputCoverage {
+    private let cube = """
+    TITLE "Identity"
+    LUT_3D_SIZE 2
+    DOMAIN_MIN 0 0 0
+    DOMAIN_MAX 1 1 1
+    0 0 0
+    1 0 0
+    0 1 0
+    1 1 0
+    0 0 1
+    1 0 1
+    0 1 1
+    1 1 1 # white
+    """
+    private let one = WLEDLayoutConfig(topCount: 1, rightCount: 0, bottomCount: 0, leftCount: 0,
+                                        startOffset: 0, hardwareLEDCount: 1, blacklistCount: 0)
+
+    @Test func cubeInterpolationAndDomain() throws {
+        let lut = try CubeLUT(name: "identity",data: Data(cube.utf8))
+        let v = SIMD3<Float>(0.25,0.75,0.125)
+        #expect(lut.apply(v) == v)
+        #expect(lut.apply(SIMD3(-2,1,2)) == SIMD3(0,1,1))
+        let text = cube.replacingOccurrences(of: "DOMAIN_MAX 1 1 1", with: "DOMAIN_MAX 2 1 1")
+        let extended = try CubeLUT(name: "domain",data: Data(text.utf8))
+        #expect(extended.apply(.one) == SIMD3(0.5,1,1))
+    }
+
+    @Test func rejectInvalidCubes() {
+        for bad in ["LUT_3D_SIZE 99", "LUT_3D_SIZE 2\n0 1 0", cube + "\n1 2 3",
+                    cube.replacingOccurrences(of: "0 0 1", with: "nan 0 1"),
+                    cube.replacingOccurrences(of: "DOMAIN_MAX 1", with: "DOMAIN_MAX 0")] {
+            #expect(throws: CubeLUT.Failure.self) { try CubeLUT(name: "bad",data: Data(bad.utf8)) }
+        }
+    }
+
+    @Test func profileMigrationAndValidation() throws {
+        var config = AppConfig()
+        let original = try AppConfig.importJSONData(config.exportJSONData())
+        #expect(original.instances[0].calibration.highPrecision == nil)
+        #expect(original.instances[0].wled.rgbw == nil)
+        config.instances[0].capture.adaptiveHDR = true
+        config.instances[0].calibration.cube = try CubeLUT(name: "profile",data: Data(cube.utf8))
+        config.instances[0].wled.segmentID = 7
+        config.instances[0].wled.delayMs = 150
+        config.instances[0].wled.rgbw = true
+        #expect(try AppConfig.importJSONData(config.exportJSONData()) == config)
+        config.instances[0].wled.delayMs = 501
+        #expect(throws: AppConfig.ConfigIOError.self) { try config.validate() }
+    }
+
+    @Test func floatingAverageAndWhiteExtraction() {
+        let pixels: [UInt8] = [20,30,100,255,21,31,101,255]
+        var sampler = LEDPrecisionSampler()
+        var values: [Double] = []
+        let color = ColorCalibrationConfig(gammaRed: 1,gammaGreen: 1,gammaBlue: 1)
+        pixels.withUnsafeBytes {
+            sampler.sample(base: $0.baseAddress!, width: 2,height: 1,stride: 8,hdr: nil,
+                           border: .zero,layout: one,calibration: color,whiteMix: 1,into: &values)
+        }
+        #expect(values.count == 4)
+        #expect(zip(values,[80,10,0,20.5]).allSatisfy { abs($0-$1) < 0.001 })
+    }
+
+    @Test func floatingSmoothingKeepsTheFirstFrame() {
+        let engine = SmoothingEngine()
+        engine.setFloatingTarget([0.499,0.501,128.2,4.0])
+        var out = [UInt8]()
+        let config = SmoothingConfig(enabled: true,timeMs: 100,mode: .linear)
+        engine.step(now: 0,config: config,into: &out)
+        #expect(out == [0,1,128,4])
+        engine.setFloatingTarget([100.9,0.501,128.2,4.0])
+        engine.step(now: 0.05,config: config,into: &out)
+        #expect(out == [51,1,128,4])
+    }
+
+    @Test func blacklistedSeamAndLetterbox() {
+        var pixels = [UInt8](repeating: 0,count: 32*24*4)
+        for i in (32*4*4)..<(32*20*4) { pixels[i] = 190 }
+        var sampler = LEDPrecisionSampler()
+        var values: [Double] = []
+        let color = ColorCalibrationConfig(gammaRed: 1,gammaGreen: 1,gammaBlue: 1)
+        for corner in WLEDStartCorner.allCases {
+            var layout = WLEDLayoutConfig(topCount: 5,rightCount: 3,bottomCount: 5,leftCount: 3,
+                startCorner: corner,hardwareLEDCount: 18,blacklistStart: 17,blacklistCount: 1,leadingBlacklistCount: 1)
+            for clockwise in [true,false] {
+                layout.clockwise = clockwise
+                pixels.withUnsafeBytes {
+                    sampler.sample(base: $0.baseAddress!,width: 32,height: 24,stride: 128,hdr: nil,
+                                   border: .init(top: 4,bottom: 4),layout: layout,calibration: color,whiteMix: nil,into: &values)
+                }
+                #expect(values.prefix(3).allSatisfy { $0 == 0 })
+                #expect(values.suffix(3).allSatisfy { $0 == 0 })
+                #expect(values[3..<51].allSatisfy { abs($0-190) < 0.01 })
+            }
+        }
+    }
+
+    @Test func hdrAdaptiveExposureAndFade() {
+        var adaptive = HDRAdaptation()
+        func gain(_ code: UInt32, _ time: Double) -> Double {
+            let pixel = code<<20 | code<<10 | code
+            return withUnsafePointer(to: pixel) { adaptive.measure($0,width: 1,height: 1,stride: 4,now: time) }
+        }
+        let dark = gain(440,0)
+        let flash = gain(1023,0.04)
+        #expect(dark > 1 && flash < dark && flash > 0.55)
+        #expect(gain(0,0.08) == flash)
+        #expect(gain(1023,0.12) < flash)
+    }
+
+    @Test func hdrDoesNotRoundTripThroughEightBits() {
+        let a = HDRToneMapper.mapFloat(901*1049601,exposure: 1)
+        let b = HDRToneMapper.mapFloat(902*1049601,exposure: 1)
+        #expect(b.x > a.x)
+        #expect((a.x*255).rounded() == (b.x*255).rounded())
+    }
+
+    @Test func splitRGBWUsesByteOffsetsAndFinalPush() {
+        let bytes = (0..<1444).map { UInt8(truncatingIfNeeded: $0) }
+        let packets = WLEDDDPProtocol.buildPackets(rgbBytes: bytes, sequence: 6, rgbw: true, baseOffset: 400)
+        #expect(packets.count == 2)
+        #expect(Array(packets[0].prefix(10)) == [0x40,6,27,1,0,0,1,144,5,160])
+        #expect(Array(packets[1].prefix(10)) == [0x41,6,27,1,0,0,7,48,0,4])
+        #expect(packets.flatMap { $0.dropFirst(10) } == bytes)
+    }
+
+    @Test func segmentAndCapabilityGuard() throws {
+        let json = #"{"state":{"on":true,"seg":[{"id":7,"start":40,"stop":41}]},"info":{"live":false,"leds":{"rgbw":true}}}"#
+        var current = try WLEDJSONClient.parseRealtimeState(data: Data(json.utf8))
+        var server = WLEDServerConfig(layout: one)
+        server.segmentID = 7
+        server.rgbw = true
+        let route = try WLEDOutputRoute.resolve(server,current)
+        #expect(route.offset == 160)
+        #expect(route.pattern([50,10,100]) == [40,0,90,10])
+        #expect(route.pattern([0,0,0,1,1,1]).isEmpty)
+        current.rgbw = false
+        #expect(throws: WLEDOutputRoute.Failure.self) { try WLEDOutputRoute.resolve(server,current) }
+        server.rgbw = false
+        server.layout.hardwareLEDCount = 2
+        #expect(throws: WLEDOutputRoute.Failure.self) { try WLEDOutputRoute.resolve(server,current) }
+        server.segmentID = 3
+        #expect(throws: WLEDOutputRoute.Failure.self) { try WLEDOutputRoute.resolve(server,current) }
+    }
+
+    @Test func clockNeverAccumulatesDelay() {
+        let a = LEDOutputClock(synchronized: true, delayMs: 0)
+        let b = LEDOutputClock(synchronized: true, delayMs: 75)
+        for n in 0..<1000 {
+            let frame = UInt64(n)*40_000_000
+            #expect(a.deadline(frame) >= frame + 3_000_000)
+            #expect(b.deadline(frame) - a.deadline(frame) == 75_000_000)
+        }
+        #expect(LEDOutputClock().deadline(12) == 12)
+    }
+
+    @Test func priorityForEveryCombination() {
+        let order: [WLEDSource] = [.suspended,.external,.locator,.manual,.screen]
+        for mask in 0..<32 {
+            let v = (0..<5).map { mask & (1 << $0) != 0 }
+            let winner = WLEDSource.resolve(suspended: v[0],external: v[1],locator: v[2],manual: v[3],screen: v[4])
+            #expect(winner == (v.firstIndex(of: true).map { order[$0] } ?? .idle))
+        }
+    }
+}
+
+extension PrecisionOutputCoverage {
+    @Test func directPQMatchesSharedConversionAtBlackBars() throws {
+        let w = 96, h = 54, stride = w+4
+        var frame = [UInt32](repeating: 0, count: stride*h)
+        for y in 8..<46 {
+            for x in 0..<w {
+                frame[y*stride+x] = UInt32((380+x)<<20) | UInt32((420+y)<<10) | 360
+            }
+        }
+        var rgb = [SIMD3<Float>]()
+        var bgra = [UInt8]()
+        var sampler = LEDPrecisionSampler()
+        let config = BlackBorderConfig()
+        let layout = WLEDLayoutConfig()
+        try frame.withUnsafeBytes { raw in
+            let base = try #require(raw.baseAddress)
+            let gain = 0.78
+            let ok = HDRToneMapper.convert(baseAddress: base,width: w,height: h,bytesPerRow: stride*4,
+                exposure: gain,keepFloat: true,into: &bgra,rgb: &rgb)
+            #expect(ok)
+            let direct = ImageProcessor.detectBlackBorderBGRA(baseAddress: base,width: w,height: h,bytesPerRow: stride*4,
+                                                              config: config,pqExposure: gain)
+            try bgra.withUnsafeBytes { mapped in
+                let address = try #require(mapped.baseAddress)
+                let shared = ImageProcessor.detectBlackBorderBGRA(baseAddress: address,width: w,height: h,bytesPerRow: w*4,config: config)
+                #expect(direct == shared)
+                #expect(direct.top > 0)
+                for mode in ColorSamplingMode.allCases {
+                    let calibration = ColorCalibrationConfig(samplingMode: mode)
+                    var a = [Double](), b = [Double]()
+                    sampler.sample(base: base,width: w,height: h,stride: stride*4,hdr: nil,pqExposure: gain,
+                                   border: direct,layout: layout,calibration: calibration,whiteMix: nil,into: &a)
+                    sampler.sample(base: address,width: w,height: h,stride: w*4,hdr: rgb,
+                                   border: shared,layout: layout,calibration: calibration,whiteMix: nil,into: &b)
+                    #expect(a.count == 360)
+                    #expect(a == b)
+                }
+            }
+        }
+    }
+}

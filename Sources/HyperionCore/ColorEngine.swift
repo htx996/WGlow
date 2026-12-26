@@ -119,6 +119,15 @@ public final class SmoothingEngine: @unchecked Sendable {
         return step(now: now, config: config, into: &out).hasData
     }
 
+    func setFloatingTarget(_ values: [Double]) {
+        guard target != values else { return }
+        if current.count != values.count { current = values }
+        linearStart = current
+        target = values
+        linearElapsed = 0
+        converged = false
+    }
+
     public func setTarget(_ rgbBytes: [UInt8]) {
         if target.count != rgbBytes.count {
             target = rgbBytes.map(Double.init)

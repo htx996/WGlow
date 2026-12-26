@@ -7,6 +7,8 @@ import Network
 
 public struct InstanceRuntimeState: Equatable, Sendable {
     public var status: ConnectionStatus = .disconnected
+    public var latencyMedianMs: Double?
+    public var latencyP95Ms: Double?
     public var sentFPS: Double = 0
     public var droppedFrames: Int = 0
     public var resolution: String = "-"
@@ -22,6 +24,7 @@ public struct InstanceRuntimeState: Equatable, Sendable {
 
 private struct StreamSignature: Hashable {
     let displayID: UInt32
+    let adaptiveHDR: Bool
     let dynamicRange: CaptureDynamicRangeMode
     let targetWidth: Int
     let targetHeight: Int
@@ -41,6 +44,7 @@ private struct StreamSignature: Hashable {
 
     init(config: CaptureConfig, resolvedDisplayID: UInt32) {
         self.displayID = resolvedDisplayID
+        self.adaptiveHDR = config.dynamicRange == .hdrPQ && config.adaptiveHDR == true
         self.dynamicRange = config.dynamicRange ?? .sdr
         self.targetWidth = config.targetWidth
         self.targetHeight = config.targetHeight
@@ -134,10 +138,12 @@ private final class PersistentLocatorSender: @unchecked Sendable {
     private var packetScratch = Data()
     private var sequence: UInt8 = 1
 
-    func send(server: WLEDServerConfig, rgbBytes: [UInt8]) {
+    private var route = WLEDOutputRoute()
+    func send(server: WLEDServerConfig, route: WLEDOutputRoute, rgbBytes: [UInt8]) {
         guard !rgbBytes.isEmpty else { return }
         queue.async { [weak self] in
             guard let self else { return }
+            self.route = route
             if self.activeHost != server.host || self.activePort != server.ddpPort || self.connection == nil {
                 self.connection?.cancel()
                 self.connection = nil
@@ -203,11 +209,12 @@ private final class PersistentLocatorSender: @unchecked Sendable {
                 length: rgbBytes.count,
                 sequence: seq,
                 isLast: true,
+                rgbw: route.channels == 4, baseOffset: route.offset,
                 into: &packetScratch
             )
             conn.send(content: packetScratch, completion: .idempotent)
         } else {
-            let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq)
+            let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq, rgbw: route.channels == 4, baseOffset: route.offset)
             for packet in packets {
                 conn.send(content: packet, completion: .idempotent)
             }
@@ -296,6 +303,7 @@ public final class AppController: ObservableObject {
         }
     }
     @Published public var manualWLEDProbeResult: WLEDDiscoveredDevice?
+    @Published public var cubeImportError: String?
     @Published public var manualWLEDError: String?
     @Published public var isProbingManualWLED = false
     /// 配置导入/导出状态提示
@@ -330,6 +338,7 @@ public final class AppController: ObservableObject {
     // 原设备地址与状态随接管记录保存，删除/改 IP 后仍能释放旧设备。
     private struct WLEDLease: Sendable {
         var record: WLEDRecoveryRecord
+        var route = WLEDOutputRoute()
         let server: WLEDServerConfig
         var original: WLEDRealtimeState { record.original }
         var pendingReleasePower: WLEDReleasePower?
@@ -354,6 +363,11 @@ public final class AppController: ObservableObject {
     @Published public private(set) var recoveringWLED = false
     private var manualWrites: [UUID: Task<Void, Never>] = [:]
     private var manualSequence: [UUID: UInt64] = [:]
+    private var locatorRequest = UUID()
+    private var locatorRoute = WLEDOutputRoute()
+    private var locatorServer: WLEDServerConfig?
+    private var locatorRecord: WLEDRecoveryRecord?
+    private var nextLocatorCheck: TimeInterval = 0
     private var pausedBeforeLocator = false
     private var nextWLEDCheck: TimeInterval = 0
     private var checkingWLED: Set<UUID> = []
@@ -493,6 +507,13 @@ public final class AppController: ObservableObject {
     public var selectedInstance: LEDInstanceConfig? {
         guard let idx = selectedInstanceIndex else { return nil }
         return config.instances[idx]
+    }
+
+    public func activeSource(for id: UUID) -> WLEDSource {
+        WLEDSource.resolve(suspended: isShuttingDown || powerGate.shouldSuspend(policy: config.powerPolicy),
+                           external: wledLeases[id]?.yielded == true || state(for: id).needsWLEDLiveTakeover,
+                           locator: locatingInstanceID == id, manual: state(for: id).isPausedForOverride,
+                           screen: runners[id]?.wledClient != nil)
     }
 
     public func state(for id: UUID) -> InstanceRuntimeState {
@@ -818,7 +839,8 @@ public final class AppController: ObservableObject {
                   let lease = wledLeases[inst.id],
                   lease.server.host == inst.wled.host,
                   lease.server.httpPort == inst.wled.httpPort,
-                  lease.server.ddpPort == inst.wled.ddpPort else { continue }
+                  lease.server.ddpPort == inst.wled.ddpPort,
+                  lease.route.length == nil || lease.route.length == inst.wled.layout.outputLEDCount else { continue }
             let nextParams = PushedWLEDParams(
                 layout: inst.wled.layout,
                 calibration: inst.calibration,
@@ -953,6 +975,7 @@ public final class AppController: ObservableObject {
         var newPushedParams: [UUID: PushedWLEDParams] = [:]
         var groups: [StreamSignature: SharedStreamGroup] = [:]
 
+        let syncOutputs = enabledInstances.filter { $0.backendKind == .wled }.count > 1
         for inst in enabledInstances {
             guard lifecycleGeneration == generation else { return }
             updateRuntime(id: inst.id) { $0.needsWLEDLiveTakeover = false }
@@ -983,12 +1006,13 @@ public final class AppController: ObservableObject {
                         }
                     )
                     guard lifecycleGeneration == generation else { return }
+                    let route = try WLEDOutputRoute.resolve(inst.wled, original)
                     let record = WLEDRecoveryRecord(server: inst.wled, original: original)
                     if let mac = original.deviceID, store.records.values.contains(where: { $0.original.deviceID == mac }) {
                         throw WLEDRecoveryError.busy
                     }
                     try store.save(record, for: inst.id)
-                    wledLeases[inst.id] = WLEDLease(record: record, server: inst.wled)
+                    wledLeases[inst.id] = WLEDLease(record: record, route: route, server: inst.wled)
                     try await wledJSONClient.resumeLiveStream(config: inst.wled, disableUDPSync: original.udpSync != nil,
                                                              disableGroups: original.udpSync?.receiveGroups != nil)
                     guard lifecycleGeneration == generation else { return }
@@ -1030,7 +1054,9 @@ public final class AppController: ObservableObject {
                     wledClient.start(
                         server: inst.wled,
                         calibration: inst.calibration,
-                        smoothing: inst.smoothing
+                        smoothing: inst.smoothing,
+                        route: wledLeases[inst.id]?.route ?? .init(),
+                        clock: LEDOutputClock(synchronized: syncOutputs, delayMs: inst.wled.delayMs ?? 0)
                     )
                     newPushedParams[inst.id] = PushedWLEDParams(
                         layout: inst.wled.layout,
@@ -1322,63 +1348,56 @@ public final class AppController: ObservableObject {
     }
 
     private func handleFrame(pixelBuffer: CVPixelBuffer, group: SharedStreamGroup, memberIDs: [UUID]) {
+        let captured = DispatchTime.now().uptimeNanoseconds
         let hdr = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
-        if !group.needsFullRGB && !hdr {
-            // 纯 WLED SDR 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
-            guard width > 0, height > 0 else { return }
+        let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0, CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let processor = group.imageProcessor
+        let cfg = group.captureConfig
 
-            guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
-            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-            let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
-
-            let border = group.imageProcessor.detectActiveBorder(
-                baseAddress: base,
-                width: width,
-                height: height,
-                bytesPerRow: rowBytes,
-                config: group.captureConfig
-            )
-            let res = group.resolutionString(width: width, height: height)
+        func distribute(_ address: UnsafeRawPointer, _ stride: Int, exposure: Double? = nil) {
+            let border: DetectedBorder
+            if group.needsFullRGB {
+                guard let frame = processor.processBGRA(baseAddress: address, srcWidth: width, srcHeight: height,
+                    srcBytesPerRow: stride, dstWidth: width, dstHeight: height, blackBorder: cfg.blackBorder) else { return }
+                border = frame.detectedBorder
+                for client in group.hyperionRunners {
+                    client.sendRawImage(rgbData: frame.rgbData, width: frame.width, height: frame.height)
+                }
+            } else {
+                border = processor.detectActiveBorder(baseAddress: address, width: width, height: height,
+                                                      bytesPerRow: stride, config: cfg, pqExposure: exposure)
+            }
+            let resolution = group.resolutionString(width: width, height: height, hdr: hdr)
             statsLock.withLock {
                 capturedCountWindow += 1
                 for id in memberIDs {
-                    latestResolutionByInstance[id] = res
+                    latestResolutionByInstance[id] = resolution
                     latestBorderByInstance[id] = border
                 }
             }
-            for wledClient in group.wledRunners {
-                wledClient.submitLockedBGRABuffer(
-                    baseAddress: base,
-                    srcWidth: width,
-                    srcHeight: height,
-                    bytesPerRow: rowBytes,
-                    border: border
-                )
-            }
-            return
-        }
-
-        guard let frame = group.imageProcessor.process(pixelBuffer: pixelBuffer, config: group.captureConfig) else {
-            return
-        }
-
-        let res = group.resolutionString(width: frame.width, height: frame.height, hdr: hdr)
-        statsLock.withLock {
-            capturedCountWindow += 1
-            for id in memberIDs {
-                latestResolutionByInstance[id] = res
-                latestBorderByInstance[id] = frame.detectedBorder
+            for client in group.wledRunners {
+                client.submitLockedBGRABuffer(baseAddress: address, srcWidth: width, srcHeight: height,
+                    bytesPerRow: stride, border: border, hdr: hdr && exposure == nil ? processor.hdrFloat : nil,
+                    pqExposure: exposure, captured: captured)
             }
         }
-
-        for wledClient in group.wledRunners {
-            wledClient.submitFrame(rgbData: frame.rgbData, width: frame.width, height: frame.height)
-        }
-        for flatBufferClient in group.hyperionRunners {
-            flatBufferClient.sendRawImage(rgbData: frame.rgbData, width: frame.width, height: frame.height)
+        if hdr && !group.needsFullRGB && group.wledRunners.count == 1 {
+            // Map only the samples read by the border scanner and LED edge rectangles.
+            let gain = processor.pqExposure(base: base, width: width, height: height, stride: rowBytes,
+                                             adaptive: cfg.adaptiveHDR == true)
+            distribute(base, rowBytes, exposure: gain)
+        } else if hdr {
+            guard processor.prepareHDR(base: base, width: width, height: height, stride: rowBytes,
+                    adaptive: cfg.adaptiveHDR == true, keepFloat: !group.wledRunners.isEmpty) else { return }
+            processor.hdrBGRAScratch.withUnsafeBytes { buffer in
+                if let address = buffer.baseAddress { distribute(address, width * 4) }
+            }
+        } else {
+            distribute(base, rowBytes)
         }
     }
 
@@ -1425,8 +1444,10 @@ public final class AppController: ObservableObject {
         guard isCapturing, lifecycleTask == nil, captureRequested, now >= nextWLEDCheck else { return }
         nextWLEDCheck = now + 4
         for (id, lease) in wledLeases {
+            let source = activeSource(for: id)
             guard let client = runners[id]?.wledClient, manualWrites[id] == nil,
-                  !state(for: id).isPausedForOverride, checkingWLED.insert(id).inserted else { continue }
+                  source == .screen || source == .locator || source == .manual,
+                  checkingWLED.insert(id).inserted else { continue }
             let generation = lifecycleGeneration
             let revision = manualSequence[id]
             Task { @MainActor [weak self] in
@@ -1435,9 +1456,23 @@ public final class AppController: ObservableObject {
                 guard let current = try? await self.wledJSONClient.readRealtimeState(config: lease.server, compact: true),
                       self.lifecycleGeneration == generation, self.lifecycleTask == nil,
                       self.runners[id]?.wledClient === client, self.manualSequence[id] == revision,
-                      self.manualWrites[id] == nil, !self.state(for: id).isPausedForOverride,
-                      let reason = lease.record.interruption(current, localIP: client.sentFrameEvidence()?.localSourceIP ?? lease.localIP)
-                else { return }
+                      self.manualWrites[id] == nil, self.activeSource(for: id) == source else { return }
+                let changedRoute = (try? WLEDOutputRoute.resolve(lease.server, current)) != lease.route
+                let ip = client.sentFrameEvidence()?.localSourceIP ?? lease.localIP
+                var interruption: String?
+                if source == .screen {
+                    interruption = lease.record.interruption(current, localIP: ip)
+                } else {
+                    do {
+                        try lease.record.verifyIdentity(current, requireID: false)
+                        try lease.record.verifySource(current, allowDDP: true, localIP: ip)
+                    } catch { interruption = error.localizedDescription }
+                }
+                guard let reason = changedRoute ? "WLED 分段或通道已改变，请检查布局并重新启动同步。" : interruption else { return }
+                if source == .locator {
+                    self.pausedBeforeLocator = true
+                    self.stopStartLEDLocator()
+                }
                 client.setPaused(true)
                 self.wledLeases[id]?.yielded = true
                 self.wledLeases[id]?.resumeOnPower = !current.isOn
@@ -1476,6 +1511,9 @@ public final class AppController: ObservableObject {
         for inst in config.instances {
             var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
             rt.sentFPS = Double(snap.1[inst.id] ?? 0)
+            let stats = runners[inst.id]?.wledClient?.measuredLatency()
+            rt.latencyMedianMs = stats?.median
+            rt.latencyP95Ms = stats?.p95
             rt.droppedFrames = snap.2[inst.id] ?? 0
             if let r = snap.3[inst.id] { rt.resolution = r }
             if let b = snap.4[inst.id] { rt.detectedBorder = b }
@@ -1660,7 +1698,7 @@ public final class AppController: ObservableObject {
     /// Each device has an independent queue. Lifecycle changes invalidate queued
     /// work and drain the in-flight request before releasing the device.
     private func controlWLED(id: UUID, command: ManualCommand) async {
-        guard lifecycleTask == nil, !isShuttingDown, isReadyToStart, locatingInstanceID != id,
+        guard lifecycleTask == nil, !isShuttingDown, isReadyToStart, activeSource(for: id) != .locator,
               let inst = config.instances.first(where: { $0.id == id && $0.backendKind == .wled }) else { return }
         let generation = lifecycleGeneration
         manualSequence[id, default: 0] &+= 1
@@ -1696,12 +1734,20 @@ public final class AppController: ObservableObject {
             guard lease?.pendingReleasePower == nil,
                   lease?.record.matches(server) ?? (store.records[id] == nil && !store.records.values.contains { $0.matches(server) })
             else { throw WLEDRecoveryError.busy }
+            let current = try await wledJSONClient.readRealtimeState(config: server)
+            try checkCurrent()
             if let lease {
-                let current = try await wledJSONClient.readRealtimeState(config: server)
-                try checkCurrent()
+                guard lease.server.segmentID == server.segmentID, lease.server.rgbw == server.rgbw,
+                      try WLEDOutputRoute.resolve(lease.server, current) == lease.route else { throw WLEDOutputRoute.Failure.segment }
                 try lease.record.verifyIdentity(current, requireID: false)
                 try lease.record.verifySource(current, allowDDP: true,
                                               localIP: client?.sentFrameEvidence()?.localSourceIP ?? lease.localIP)
+            } else {
+                guard !current.wasLive else { throw WLEDRecoveryError.active }
+                if let id = server.segmentID, current.segments?.contains(where: { $0.id == id }) != true {
+                    throw WLEDOutputRoute.Failure.segment
+                }
+                if server.rgbw == true && current.rgbw != true { throw WLEDOutputRoute.Failure.white }
             }
             let action: ManualCommand
             if case .power(true) = command, lease?.resumeOnPower == true {
@@ -1791,6 +1837,10 @@ public final class AppController: ObservableObject {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
             await controlWLED(id: id, command: .color(r, g, b))
+        } else if let flat = runners[id]?.flatBufferClient {
+            guard lifecycleTask == nil, isReadyToStart else { return }
+            flat.holdColor([UInt8(clamping: r), UInt8(clamping: g), UInt8(clamping: b)])
+            updateRuntime(id: id) { $0.isPausedForOverride = true }
         } else {
             do {
                 try await hyperionJSONRPCClient.setColor(
@@ -1808,10 +1858,13 @@ public final class AppController: ObservableObject {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
             await controlWLED(id: id, command: .resume)
+        } else if let flat = runners[id]?.flatBufferClient {
+            guard lifecycleTask == nil, isReadyToStart else { return }
+            flat.holdColor(nil)
+            updateRuntime(id: id) { $0.isPausedForOverride = false }
         } else {
             do {
                 try await hyperionJSONRPCClient.clearPriority(inst.hyperion.priority, config: inst.hyperion)
-                runners[id]?.flatBufferClient?.sendClear()
             } catch {
                 updateRuntime(id: id) { $0.lastError = error.localizedDescription }
             }
@@ -1881,6 +1934,42 @@ public final class AppController: ObservableObject {
     private func startLocator(for id: UUID, mode: LEDLocatorMode) {
         guard lifecycleTask == nil, manualWrites[id] == nil, !isShuttingDown,
               pendingWLEDRecovery[id] == nil, wledLeases[id]?.yielded != true else { return }
+        guard let inst = config.instances.first(where: { $0.id == id && $0.backendKind == .wled }),
+              ![.suspended, .external].contains(activeSource(for: id)) else { return }
+        if locatingInstanceID == id {
+            beginLocator(for: id, mode: mode)
+            return
+        }
+        let token = UUID()
+        locatorRequest = token
+        let generation = lifecycleGeneration
+        Task { @MainActor in
+            do {
+                let store = try openJournal()
+                let current = try await wledJSONClient.readRealtimeState(config: inst.wled)
+                guard token == locatorRequest, generation == lifecycleGeneration, lifecycleTask == nil,
+                      manualWrites[id] == nil, isReadyToStart,
+                      config.instances.contains(where: { $0.id == id && $0.wled == inst.wled }) else { return }
+                if let lease = wledLeases[id] {
+                    guard lease.pendingReleasePower == nil, !lease.yielded, lease.record.matches(inst.wled) else { throw WLEDRecoveryError.busy }
+                    try lease.record.verifyIdentity(current, requireID: false)
+                    try lease.record.verifySource(current, allowDDP: true, localIP: lease.localIP)
+                } else if current.wasLive || store.records.values.contains(where: { $0.matches(inst.wled) }) {
+                    throw WLEDRecoveryError.active
+                }
+                let route = try WLEDOutputRoute.resolve(inst.wled, current)
+                if let lease = wledLeases[id], route != lease.route { throw WLEDOutputRoute.Failure.segment }
+                if locatingInstanceID != nil { stopStartLEDLocator() }
+                locatorServer = inst.wled
+                locatorRecord = WLEDRecoveryRecord(server: inst.wled, original: current)
+                locatorRoute = route
+                nextLocatorCheck = ProcessInfo.processInfo.systemUptime + 4
+                beginLocator(for: id, mode: mode)
+            } catch { updateRuntime(id: id) { $0.lastError = error.localizedDescription } }
+        }
+    }
+
+    private func beginLocator(for id: UUID, mode: LEDLocatorMode) {
         if let prevID = locatingInstanceID, prevID != id {
             stopStartLEDLocator()
         }
@@ -1908,6 +1997,28 @@ public final class AppController: ObservableObject {
         guard let id = locatingInstanceID,
               let cur = config.instances.first(where: { $0.id == id }),
               cur.backendKind == .wled else { return }
+        guard let server = locatorServer, server.host == cur.wled.host, server.httpPort == cur.wled.httpPort,
+              server.ddpPort == cur.wled.ddpPort, server.segmentID == cur.wled.segmentID,
+              server.rgbw == cur.wled.rgbw, activeSource(for: id) == .locator else {
+            stopStartLEDLocator()
+            return
+        }
+        if runners[id] == nil, let record = locatorRecord, ProcessInfo.processInfo.systemUptime >= nextLocatorCheck {
+            nextLocatorCheck = ProcessInfo.processInfo.systemUptime + 4
+            let token = locatorRequest
+            Task { @MainActor in
+                do {
+                    let state = try await wledJSONClient.readRealtimeState(config: server, compact: true)
+                    try record.verifyIdentity(state, requireID: false)
+                    try record.verifySource(state, allowDDP: true, localIP: nil)
+                    guard try WLEDOutputRoute.resolve(server, state) == locatorRoute else { throw WLEDOutputRoute.Failure.segment }
+                } catch {
+                    guard token == locatorRequest, locatingInstanceID == id else { return }
+                    stopStartLEDLocator()
+                    updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                }
+            }
+        }
         if togglePulse {
             locatorPulseOn.toggle()
         }
@@ -1928,7 +2039,7 @@ public final class AppController: ObservableObject {
         if let wledClient = runners[id]?.wledClient {
             wledClient.sendRawPattern(pattern)
         } else {
-            locatorSender.send(server: cur.wled, rgbBytes: pattern)
+            locatorSender.send(server: cur.wled, route: locatorRoute, rgbBytes: locatorRoute.pattern(pattern))
         }
     }
 
@@ -2017,6 +2128,9 @@ public final class AppController: ObservableObject {
     }
 
     public func stopStartLEDLocator() {
+        locatorRequest = UUID()
+        locatorServer = nil
+        locatorRecord = nil
         locatorTimer?.invalidate()
         locatorTimer = nil
         locatorSender.close()

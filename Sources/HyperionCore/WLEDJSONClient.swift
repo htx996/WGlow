@@ -28,6 +28,8 @@ public struct WLEDRealtimeState: Equatable, Sendable, Codable {
     public let liveMode: String?
     public let liveSourceIP: String?
     public let deviceID: String?
+    public var segments: [WLEDSegment]?
+    public var rgbw: Bool?
 
     public init(isOn: Bool, liveOverride: Int?, udpSync: WLEDUDPSyncState?, wasLive: Bool,
                 liveMode: String? = nil, liveSourceIP: String? = nil, deviceID: String? = nil) {
@@ -55,11 +57,13 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
     public let ledCount: Int
     public let isOn: Bool
     public let brightness: Int // 0..255
-    public let currentEffectID: Int
+    public var currentEffectID: Int
     public let isLiveActive: Bool
     public let liveSource: String?
     public let udpSync: WLEDUDPSyncState?
     public let effects: [WLEDEffectItem]
+    public var segments: [WLEDSegment] = []
+    public var rgbw: Bool = false
 
     public init(
         name: String,
@@ -139,7 +143,11 @@ public final class WLEDJSONClient: @unchecked Sendable {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw WLEDJSONError.httpError(code)
         }
-        return try Self.parseDeviceInfo(data: data)
+        var result = try Self.parseDeviceInfo(data: data)
+        if let id = config.segmentID, let segment = result.segments.first(where: { $0.id == id }) {
+            result.currentEffectID = segment.effect
+        }
+        return result
     }
 
     /// 只读取接管需要的字段，避免在缺失状态时猜测并覆盖灯带。
@@ -164,9 +172,18 @@ public final class WLEDJSONClient: @unchecked Sendable {
         if let send = udpn?["send"] as? Bool, let recv = udpn?["recv"] as? Bool {
             sync = WLEDUDPSyncState(send: send, recv: recv, receiveGroups: udpn?["rgrp"] as? UInt8)
         } else { sync = nil }
-        return WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue,
+        var result = WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue,
                                  udpSync: sync, wasLive: live, liveMode: info["lm"] as? String,
                                  liveSourceIP: info["lip"] as? String, deviceID: info["mac"] as? String)
+        let leds = info["leds"] as? [String: Any]
+        result.segments = WLEDSegment.parse(state["seg"] as? [[String: Any]] ?? [])
+        result.rgbw = supportsWhite(leds)
+        return result
+    }
+
+    private static func supportsWhite(_ leds: [String: Any]?) -> Bool {
+        if let rgbw = leds?["rgbw"] as? Bool { return rgbw }
+        return ((leds?["lc"] as? Int ?? 0) & 2) != 0
     }
 
     /// 只有明确授权的目标才允许退出旧实时模式。清除后短暂观察，避免与持续发帧的控制器争抢。
@@ -258,16 +275,18 @@ public final class WLEDJSONClient: @unchecked Sendable {
     public func triggerEffect(effectID: Int, config: WLEDServerConfig, override: Bool = true) async throws {
         var payload: [String: Any] = [
             "on": true,
-            "seg": [["id": 0, "fx": effectID]]
+            "seg": [["id": config.segmentID ?? 0, "fx": effectID]]
         ]
         if override { payload["lor"] = 2 }
         try await setState(payload, config: config)
     }
 
     public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig, override: Bool = true) async throws {
+        let w = Int((Double(min(r,g,b)) * (config.whiteMix ?? 1)).rounded())
+        let values = config.rgbw == true ? [r-w,g-w,b-w,w] : [r,g,b]
         var payload: [String: Any] = [
             "on": true,
-            "seg": [["id": 0, "fx": 0, "col": [[r, g, b]]]]
+            "seg": [["id": config.segmentID ?? 0, "fx": 0, "col": [values]]]
         ]
         if override { payload["lor"] = 2 }
         try await setState(payload, config: config)
@@ -379,7 +398,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
             WLEDEffectItem(id: idx, name: label)
         }.filter { !$0.name.isEmpty }
 
-        return WLEDDeviceInfo(
+        var result = WLEDDeviceInfo(
             name: name,
             version: version,
             ledCount: ledCount,
@@ -391,6 +410,9 @@ public final class WLEDJSONClient: @unchecked Sendable {
             udpSync: udpSync,
             effects: effects
         )
+        result.segments = WLEDSegment.parse(segs)
+        result.rgbw = supportsWhite(leds)
+        return result
     }
 }
 

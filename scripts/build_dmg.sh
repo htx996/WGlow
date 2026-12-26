@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="WGlow"
-VERSION="0.1.2"
+VERSION="0.1.3"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"

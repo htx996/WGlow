@@ -724,9 +724,58 @@ struct SettingsView: View {
 
     // MARK: - Tab 3: Color LUT & Smoothing
 
+    private func importCube(for id: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "导入三维色彩查找表"
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        controller.cubeImportError = nil
+        Task {
+            do {
+                let cube = try await Task.detached(priority: .userInitiated) {
+                    let handle = try FileHandle(forReadingFrom: url)
+                    defer { try? handle.close() }
+                    let bytes = try handle.read(upToCount: 4_194_305) ?? Data()
+                    return try CubeLUT(name: url.lastPathComponent, data: bytes)
+                }.value
+                if let i = controller.config.instances.firstIndex(where: { $0.id == id }) {
+                    controller.config.instances[i].calibration.cube = cube
+                }
+            } catch { controller.cubeImportError = error.localizedDescription }
+        }
+    }
+
+    private func precisionSection(index: Int) -> some View {
+        let color = controller.config.instances[index].calibration
+        let required = color.cube != nil || controller.config.instances[index].wled.rgbw == true
+            || controller.config.instances[index].capture.dynamicRange == .hdrPQ
+        return Section("浮点校色与 3D LUT") {
+            Toggle("浮点采样与平滑", isOn: Binding(
+                get: { required || color.highPrecision == true },
+                set: { controller.config.instances[index].calibration.highPrecision = $0 }
+            )).disabled(required)
+            HStack {
+                if let cube = color.cube {
+                    Text("\(cube.name) · \(cube.size)³").lineLimit(1).truncationMode(.middle)
+                    Button("移除") {
+                        controller.config.instances[index].calibration.cube = nil
+                        controller.cubeImportError = nil
+                    }
+                }
+                Spacer()
+                Button("导入 .cube…") { importCube(for: controller.config.instances[index].id) }
+            }
+            if let cubeError = controller.cubeImportError { Text(cubeError).font(.caption).foregroundStyle(.red) }
+            Text("支持 2–33 阶 RGB 三维查找表，应用于每颗灯珠的取色结果。HDR、RGBW 或加载 LUT 时自动使用浮点处理。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     private func colorAndSmoothingTab(index: Int) -> some View {
         Form {
-            Section("色彩校准（预计算 LUT 查表，修改即时生效）") {
+            precisionSection(index: index)
+            Section("色彩校准（修改即时生效）") {
                 Picker("区域取色", selection: Binding(
                     get: { controller.config.instances[index].calibration.samplingMode ?? .mean },
                     set: { controller.config.instances[index].calibration.samplingMode = $0 }
@@ -828,7 +877,13 @@ struct SettingsView: View {
                         Text(CaptureDynamicRangeMode.hdrPQ.displayName).tag(CaptureDynamicRangeMode.hdrPQ)
                     }
                 }
-                Text("HDR 实验模式需要 Apple Silicon / macOS 15+，将 10-bit PQ 画面转换为灯带可用的 SDR；更改后重启采集。")
+                if controller.config.instances[index].capture.dynamicRange == .hdrPQ {
+                    Toggle("自适应 HDR 色调映射", isOn: Binding(
+                        get: { controller.config.instances[index].capture.adaptiveHDR == true },
+                        set: { controller.config.instances[index].capture.adaptiveHDR = $0 }
+                    ))
+                }
+                Text("HDR 需要 Apple Silicon 和 macOS 15 或更高版本。自适应模式根据画面高光调整曝光。修改后重启采集。")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
             }
@@ -913,6 +968,51 @@ struct SettingsView: View {
 
     // MARK: - Tab 5: Device & Effects (WLED JSON API / Hyperion JSON-RPC)
 
+    private func outputSection(index: Int) -> some View {
+        let inst = controller.config.instances[index]
+        let st = controller.state(for: inst.id)
+        let segments = st.wledInfo?.segments ?? []
+        return Section("输出与时钟") {
+            LabeledContent("当前信号源", value: controller.activeSource(for: inst.id).rawValue)
+            if let median = st.latencyMedianMs, let p95 = st.latencyP95Ms {
+                LabeledContent("采集回调到本机发送完成", value: String(format: "中位 %.1f ms · P95 %.1f ms", median, p95))
+            }
+            Picker("屏幕输出与特效分段", selection: $controller.config.instances[index].wled.segmentID) {
+                Text("整条灯带（特效使用分段 0）").tag(nil as Int?)
+                ForEach(segments) { seg in
+                    Text("分段 \(seg.id) · \(seg.start)–\(seg.stop-1) · \(seg.length) 颗").tag(Optional(seg.id))
+                }
+                if let id = inst.wled.segmentID, !segments.contains(where: { $0.id == id }) {
+                    Text("分段 \(id) · 等待设备确认").tag(Optional(id))
+                }
+            }
+            if let id = inst.wled.segmentID, let segment = segments.first(where: { $0.id == id }) {
+                Text("分段按物理地址输出。布局需对应 \(segment.length) 颗，当前为 \(inst.wled.layout.outputLEDCount) 颗。电源和硬件亮度仍作用于整台设备。")
+                    .font(.caption).foregroundStyle(segment.length == inst.wled.layout.outputLEDCount ? Color.secondary : Color.orange)
+            }
+            Toggle("RGBW 四通道输出", isOn: Binding(
+                get: { inst.wled.rgbw == true },
+                set: { controller.config.instances[index].wled.rgbw = $0 }
+            ))
+            if inst.wled.rgbw == true {
+                if st.wledInfo?.rgbw == false { Text("当前设备未报告 RGBW 支持。").foregroundStyle(.orange) }
+                sliderRow("提取白色", value: Binding(
+                    get: { inst.wled.whiteMix ?? 1 },
+                    set: { controller.config.instances[index].wled.whiteMix = $0 }
+                ), range: 0...1, format: "%.2f")
+            }
+            Stepper("发送延迟 \(inst.wled.delayMs ?? 0) ms", value: Binding(
+                get: { inst.wled.delayMs ?? 0 },
+                set: { controller.config.instances[index].wled.delayMs = $0 }
+            ), in: 0...500)
+            Text("多台 WLED 自动共用输出时钟。为较快的灯带增加延迟以对齐较慢的设备。修改分段、通道或延迟后重启采集。")
+                .font(.caption).foregroundStyle(.secondary)
+            if controller.isCapturing {
+                Button("重启采集应用新参数") { Task { await controller.restartCapture() } }
+            }
+        }
+    }
+
     private func deviceControlTab(index: Int) -> some View {
         let inst = controller.config.instances[index]
         let st = controller.state(for: inst.id)
@@ -956,6 +1056,7 @@ struct SettingsView: View {
             }
 
             if inst.backendKind == .wled {
+                outputSection(index: index)
                 if let info = st.wledInfo {
                     Section("WLED 硬件控制") {
                         HStack {

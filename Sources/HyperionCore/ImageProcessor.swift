@@ -151,7 +151,9 @@ public final class BlackBorderProcessor: @unchecked Sendable {
 /// - 内置带多帧防抖的 `BlackBorderProcessor`
 public final class ImageProcessor: @unchecked Sendable {
     private var bgraScratch: [UInt8] = []
-    private var hdrBGRAScratch: [UInt8] = []
+    private var hdrAdaptation = HDRAdaptation()
+    private(set) var hdrFloat: [SIMD3<Float>] = []
+    private(set) var hdrBGRAScratch: [UInt8] = []
     private var rgbScratch: [UInt8] = []
     private var cropScratch: [UInt8] = []
     private let borderProcessor = BlackBorderProcessor()
@@ -200,7 +202,8 @@ public final class ImageProcessor: @unchecked Sendable {
         width: Int,
         height: Int,
         bytesPerRow: Int,
-        config: CaptureConfig
+        config: CaptureConfig,
+        pqExposure: Double? = nil
     ) -> DetectedBorder {
         guard config.blackBorder.enabled else {
             if borderFrameCounter != 0 || !lastMeasuredBorder.isZero {
@@ -219,7 +222,7 @@ public final class ImageProcessor: @unchecked Sendable {
                 width: width,
                 height: height,
                 bytesPerRow: bytesPerRow,
-                config: config.blackBorder
+                config: config.blackBorder, pqExposure: pqExposure
             )
             // 仅把真实测量算作一次证据；每四帧扫描一次，换算时间窗以接近旧配置的帧数。
             var measuredConfig = config.blackBorder
@@ -237,7 +240,8 @@ public final class ImageProcessor: @unchecked Sendable {
         width: Int,
         height: Int,
         bytesPerRow: Int,
-        config: BlackBorderConfig
+        config: BlackBorderConfig,
+        pqExposure: Double? = nil
     ) -> DetectedBorder {
         let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
         let stepX = max(1, width / 80)
@@ -251,6 +255,11 @@ public final class ImageProcessor: @unchecked Sendable {
             config: config
         ) { x, y in
             let idx = y * bytesPerRow + x * 4
+            if let exposure = pqExposure {
+                let word = UInt32(littleEndian: baseAddress.loadUnaligned(fromByteOffset: idx, as: UInt32.self))
+                let v = HDRToneMapper.mapFloat(word, exposure: exposure)
+                return (max(v.x, v.y, v.z) * 255).rounded() <= Float(threshold)
+            }
             // BGRA 顺序：ptr[idx]=B, +1=G, +2=R
             return ptr[idx] <= threshold && ptr[idx + 1] <= threshold && ptr[idx + 2] <= threshold
         }
@@ -390,6 +399,18 @@ public final class ImageProcessor: @unchecked Sendable {
         return DetectedBorder(top: top, bottom: bottom, left: left, right: right)
     }
 
+    func pqExposure(base: UnsafeRawPointer, width: Int, height: Int, stride: Int, adaptive: Bool) -> Double {
+        adaptive ? hdrAdaptation.measure(base, width: width, height: height, stride: stride,
+                                         now: ProcessInfo.processInfo.systemUptime) : 1
+    }
+
+    func prepareHDR(base: UnsafeRawPointer, width: Int, height: Int, stride: Int, adaptive: Bool, keepFloat: Bool) -> Bool {
+        guard (1...640).contains(width), (1...360).contains(height), stride >= width*4 else { return false }
+        let gain = pqExposure(base: base, width: width, height: height, stride: stride, adaptive: adaptive)
+        return HDRToneMapper.convert(baseAddress: base, width: width, height: height, bytesPerRow: stride,
+                                     exposure: gain, keepFloat: keepFloat, into: &hdrBGRAScratch, rgb: &hdrFloat)
+    }
+
     public func process(pixelBuffer: CVPixelBuffer, config: CaptureConfig) -> ProcessedFrame? {
         let srcWidth = CVPixelBufferGetWidth(pixelBuffer)
         let srcHeight = CVPixelBufferGetHeight(pixelBuffer)
@@ -405,8 +426,8 @@ public final class ImageProcessor: @unchecked Sendable {
         let dstH = max(9, min(360, config.targetHeight))
 
         if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked {
-            guard HDRToneMapper.convertToBGRA(baseAddress: baseAddress, width: srcWidth,
-                    height: srcHeight, bytesPerRow: bytesPerRow, into: &hdrBGRAScratch) else { return nil }
+            guard prepareHDR(base: baseAddress, width: srcWidth, height: srcHeight, stride: bytesPerRow,
+                             adaptive: config.adaptiveHDR == true, keepFloat: false) else { return nil }
             // Read a local immutable snapshot, allowing processBGRA to mutate its other scratch buffers.
             let mapped = hdrBGRAScratch
             return mapped.withUnsafeBytes { raw in

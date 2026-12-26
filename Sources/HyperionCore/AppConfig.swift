@@ -180,6 +180,8 @@ public enum ColorSamplingMode: String, Codable, CaseIterable, Identifiable, Send
 public struct ColorCalibrationConfig: Codable, Equatable, Sendable {
     /// 可选字段确保旧配置、备份可直接读取。
     public var samplingMode: ColorSamplingMode?
+    public var highPrecision: Bool?
+    public var cube: CubeLUT?
 
     /// 亮度（0.0 - 1.0）
     public var brightness: Double
@@ -329,6 +331,7 @@ public enum CaptureDynamicRangeMode: String, Codable, CaseIterable, Identifiable
 public struct CaptureConfig: Codable, Equatable, Sendable {
     /// 旧配置缺省使用 SDR；HDR 需主动开启。
     public var dynamicRange: CaptureDynamicRangeMode?
+    public var adaptiveHDR: Bool?
     /// nil 表示默认主显示器
     public var displayID: UInt32?
     public var targetWidth: Int
@@ -405,6 +408,10 @@ public struct WLEDServerConfig: Codable, Equatable, Sendable {
     public var ddpPort: UInt16
     public var httpPort: UInt16
     public var layout: WLEDLayoutConfig
+    public var rgbw: Bool?
+    public var whiteMix: Double?
+    public var segmentID: Int?
+    public var delayMs: Int?
 
     public init(
         host: String = "192.168.2.31",
@@ -584,6 +591,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
             let key: String
             switch inst.backendKind {
             case .wled:
+                guard inRange(inst.wled.whiteMix ?? 1, 0...1), (0...500).contains(inst.wled.delayMs ?? 0),
+                      (0...255).contains(inst.wled.segmentID ?? 0) else { throw fail("白色通道、分段或延迟参数无效") }
                 host = inst.wled.host
                 guard inst.wled.httpPort > 0, inst.wled.ddpPort > 0, layout.totalLEDs > 0 else { throw fail("WLED 端口或灯珠数量无效") }
                 key = "wled:\(host.lowercased()):\(inst.wled.httpPort)"

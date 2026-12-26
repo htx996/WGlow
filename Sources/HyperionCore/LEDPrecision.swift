@@ -1,0 +1,167 @@
+import Foundation
+
+/// Red varies fastest in .cube files. Keep only the validated, portable text
+/// in exported configurations and decode once when importing a profile.
+public struct CubeLUT: Codable, Equatable, Sendable {
+    public let name: String
+    public let size: Int
+    private let source: Data
+    private let entries: [SIMD3<Float>]
+    private let lower: SIMD3<Float>
+    private let scale: SIMD3<Float>
+
+    public enum Failure: LocalizedError {
+        case invalid
+        public var errorDescription: String? { "需要完整的 2–33 阶三维 .cube 文件，大小限 4 MB。" }
+    }
+
+    public init(name: String, data: Data) throws {
+        guard data.count <= 4_194_304, let text = String(data: data, encoding: .utf8) else { throw Failure.invalid }
+        var n = 0, values = [SIMD3<Float>]()
+        var low = SIMD3<Float>.zero, high = SIMD3<Float>(repeating: 1)
+        for line in text.split(whereSeparator: \.isNewline) {
+            let tokens = line.prefix { $0 != "#" }.split(whereSeparator: \.isWhitespace)
+            guard let first = tokens.first, first != "TITLE" else { continue }
+            if first == "LUT_3D_SIZE" {
+                guard n == 0, tokens.count == 2, let dimension = Int(tokens[1]),
+                      (2...33).contains(dimension) else { throw Failure.invalid }
+                n = dimension
+                values.reserveCapacity(n*n*n)
+                continue
+            }
+            let domain = first == "DOMAIN_MIN" || first == "DOMAIN_MAX"
+            let fields = tokens.dropFirst(domain ? 1 : 0)
+            guard fields.count == 3 else { throw Failure.invalid }
+            let numbers = fields.compactMap { Float($0) }
+            guard numbers.count == 3, numbers.allSatisfy({ $0.isFinite && abs($0) <= 65504 }) else { throw Failure.invalid }
+            let v = SIMD3<Float>(numbers[0], numbers[1], numbers[2])
+            if first == "DOMAIN_MIN" { low = v }
+            else if first == "DOMAIN_MAX" { high = v }
+            else {
+                guard values.count < n*n*n else { throw Failure.invalid }
+                values.append(v)
+            }
+        }
+        guard n >= 2, values.count == n*n*n, (0..<3).allSatisfy({ high[$0] - low[$0] >= 1e-7 }) else { throw Failure.invalid }
+        self.name = String(name.prefix(128))
+        source = data
+        entries = values
+        size = n
+        lower = low
+        scale = Float(n-1) / (high - low)
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, source }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(name: c.decode(String.self, forKey: .name), data: c.decode(Data.self, forKey: .source))
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.name == rhs.name && lhs.source == rhs.source }
+
+    func apply(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
+        let u = ((rgb - lower) * scale).clamped(lowerBound: .zero, upperBound: .init(repeating: Float(size - 1)))
+        let x = min(size - 2, Int(u.x)), y = min(size - 2, Int(u.y)), z = min(size - 2, Int(u.z))
+        let base = x + size * (y + size*z)
+        let f = u - SIMD3(Float(x), Float(y), Float(z))
+        func row(_ index: Int) -> SIMD3<Float> {
+            entries[index] + (entries[index+1] - entries[index]) * f.x
+        }
+        func plane(_ start: Int) -> SIMD3<Float> {
+            let a = row(start)
+            return a + (row(start + size) - a) * f.y
+        }
+        let a = plane(base)
+        return (a + (plane(base + size*size) - a) * f.z).clamped(lowerBound: .zero, upperBound: .one)
+    }
+}
+
+struct LEDPrecisionSampler {
+    private var previous: WLEDLayoutConfig?
+    private var positions: [WLEDDDPProtocol.LEDPosition] = []
+    private var active: [Int] = []
+    private static let linear = (0..<256).map { decode(Float($0) / 255) }
+    static func decode(_ v: Float) -> Float {
+        v <= 0.04045 ? v/12.92 : pow((v + 0.055)/1.055, 2.4)
+    }
+    static func encode(_ v: Float) -> Float {
+        v <= 0.0031308 ? v*12.92 : 1.055 * pow(v, 1/2.4) - 0.055
+    }
+
+    static func calibrate(_ mean: SIMD3<Float>, _ c: ColorCalibrationConfig) -> SIMD3<Float> {
+        var v = c.cube?.apply(mean) ?? mean
+        let y = v.x * 0.2126 + v.y * 0.7152 + v.z * 0.0722
+        v = (y + (v - y) * Float(c.saturation)).clamped(lowerBound: .zero, upperBound: .one)
+        func correct(_ x: Float, _ gamma: Double, _ gain: Double) -> Float {
+            x * 255 <= Float(c.blackThreshold) ? 0 : min(1, pow(x, Float(gamma)) * Float(gain * c.brightness))
+        }
+        return SIMD3(correct(v.x, c.gammaRed, c.gainRed), correct(v.y, c.gammaGreen, c.gainGreen),
+                     correct(v.z, c.gammaBlue, c.gainBlue)) * 255
+    }
+
+    mutating func sample(base: UnsafeRawPointer, width: Int, height: Int, stride: Int,
+                         hdr: [SIMD3<Float>]?, pqExposure: Double? = nil, border: DetectedBorder, layout: WLEDLayoutConfig,
+                         calibration c: ColorCalibrationConfig, whiteMix: Double?, into out: inout [Double]) {
+        guard width > 0, height > 0, stride >= width*4, hdr == nil || hdr?.count == width*height else {
+            out.removeAll()
+            return
+        }
+        if previous != layout {
+            positions = WLEDDDPProtocol.orderedLEDPositions(layout: layout)
+            active = WLEDDDPProtocol.activePhysicalIndices(layout: layout)
+            previous = layout
+        }
+        let clipped = border.left >= 0 && border.right >= 0 && border.top >= 0 && border.bottom >= 0
+            && width - border.left - border.right >= max(8,width/4)
+            && height - border.top - border.bottom >= max(8,height/4)
+        let ox = clipped ? border.left : 0, oy = clipped ? border.top : 0
+        let w = width - ox - (clipped ? border.right : 0), h = height - oy - (clipped ? border.bottom : 0)
+        let dh = max(1, min(h, Int((Double(h)*layout.hDepthRatio).rounded())))
+        let dw = max(1, min(w, Int((Double(w)*layout.vDepthRatio).rounded())))
+        let channels = whiteMix == nil ? 3 : 4
+        let count = layout.outputLEDCount * channels
+        if out.count != count { out = Array(repeating: 0, count: count) }
+        else { out.withUnsafeMutableBufferPointer { $0.update(repeating: 0) } }
+        let mode = c.samplingMode ?? .mean
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<min(active.count, positions.count) {
+            let p = positions[i], idx = p.indexInEdge, n = p.edgeCount
+            let horizontal = p.edge == .top || p.edge == .bottom
+            let x = horizontal ? idx*w/n : (p.edge == .left ? 0 : w-dw)
+            let y = horizontal ? (p.edge == .top ? 0 : h-dh) : idx*h/n
+            let ex = horizontal ? max(x+1, (idx+1)*w/n) : x+dw
+            let ey = horizontal ? y+dh : max(y+1, (idx+1)*h/n)
+            var sum = SIMD3<Float>.zero
+            for row in y..<ey {
+                let start = (oy+row)*stride + ox*4
+                for col in x..<ex {
+                    let k = start + col*4
+                    var v: SIMD3<Float>
+                    if let exposure = pqExposure {
+                        let word = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: k, as: UInt32.self))
+                        v = HDRToneMapper.mapFloat(word, exposure: exposure)
+                        if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
+                    } else if let hdr {
+                        v = hdr[(oy+row)*width + ox+col]
+                        if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
+                    } else if mode == .linearLight {
+                        v = SIMD3(Self.linear[Int(bytes[k+2])],Self.linear[Int(bytes[k+1])],Self.linear[Int(bytes[k])])
+                    } else {
+                        v = SIMD3(Float(bytes[k+2]),Float(bytes[k+1]),Float(bytes[k])) / 255
+                    }
+                    sum += mode == .meanSquared ? v*v : v
+                }
+            }
+            var mean = sum / Float((ey-y)*(ex-x))
+            if mode == .meanSquared { mean = mean.squareRoot() }
+            if mode == .linearLight { mean = SIMD3(Self.encode(mean.x),Self.encode(mean.y),Self.encode(mean.z)) }
+            let rgb = Self.calibrate(mean, c)
+            let j = active[i]*channels
+            let white = Double(min(rgb.x, rgb.y, rgb.z)) * (whiteMix ?? 0)
+            out[j] = Double(rgb.x) - white
+            out[j+1] = Double(rgb.y) - white
+            out[j+2] = Double(rgb.z) - white
+            if channels == 4 { out[j+3] = white }
+        }
+    }
+}

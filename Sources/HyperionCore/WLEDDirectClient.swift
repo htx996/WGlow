@@ -15,6 +15,7 @@ public enum WLEDDDPProtocol {
         length: Int,
         sequence: UInt8,
         isLast: Bool,
+        rgbw: Bool = false, baseOffset: Int = 0,
         into packet: inout Data
     ) {
         let totalSize = headerSize + length
@@ -23,13 +24,13 @@ public enum WLEDDDPProtocol {
         }
         let seq: UInt8 = sequence & 0x0F
         let flags: UInt8 = isLast ? 0x41 : 0x40
-        let off = UInt32(offset)
+        let off = UInt32(baseOffset + offset)
         let len = UInt16(length)
         packet.withUnsafeMutableBytes { dstRaw in
             guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             dst[0] = flags
             dst[1] = seq
-            dst[2] = 0x0B // DDP_TYPE_RGB24
+            dst[2] = rgbw ? 0x1B : 0x0B
             dst[3] = 0x01
             dst[4] = UInt8((off >> 24) & 0xFF)
             dst[5] = UInt8((off >> 16) & 0xFF)
@@ -45,7 +46,7 @@ public enum WLEDDDPProtocol {
     }
 
     /// 将 RGB 字节数组按 DDP 分片打包。
-    public static func buildPackets(rgbBytes: [UInt8], sequence: UInt8 = 0) -> [Data] {
+    public static func buildPackets(rgbBytes: [UInt8], sequence: UInt8 = 0, rgbw: Bool = false, baseOffset: Int = 0) -> [Data] {
         guard !rgbBytes.isEmpty else { return [] }
         var packets: [Data] = []
         var offset = 0
@@ -56,7 +57,7 @@ public enum WLEDDDPProtocol {
             let chunkLen = min(maxPayloadBytes, total - offset)
             let isLast = (offset + chunkLen) >= total
             var packet = Data()
-            writePacket(rgbBytes: rgbBytes, offset: offset, length: chunkLen, sequence: seq, isLast: isLast, into: &packet)
+            writePacket(rgbBytes: rgbBytes, offset: offset, length: chunkLen, sequence: seq, isLast: isLast, rgbw: rgbw, baseOffset: baseOffset, into: &packet)
             packets.append(packet)
             offset += chunkLen
         }
@@ -727,6 +728,32 @@ public final class WLEDDirectClient: @unchecked Sendable {
 
     private var outputTimer: DispatchSourceTimer?
     private var latestRGB: [UInt8] = []
+    private var latestFloat: [Double] = []
+    private var pendingFloat: [Double] = []
+    private var sampleFloat: [Double] = []
+    private var sampler = LEDPrecisionSampler()
+    private var snapshotCalibration = ColorCalibrationConfig()
+    private var route = WLEDOutputRoute()
+    private var clock = LEDOutputClock()
+    private var sampleGeneration: UInt64 = 0
+    private var pendingTime: UInt64 = 0
+    private var latestTime: UInt64 = 0
+    private var timedFrame: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private struct ScheduledFrame {
+        let due: UInt64
+        let stamp: UInt64
+        let bytes: [UInt8]
+        let values: [Double]
+    }
+    private var scheduled = [ScheduledFrame]()
+    private var deadlineTimer: DispatchSourceTimer?
+    private var latencySamples = [Double]()
+    public func measuredLatency() -> (median: Double, p95: Double)? {
+        let values = paramLock.withLock { latencySamples }.sorted()
+        guard !values.isEmpty else { return nil }
+        return (values[values.count/2], values[(values.count*95-1)/100])
+    }
     // 仅网络队列使用；与 HTTP 确认所需的异步 UDP 完成证据分开。
     private var hasQueuedInitialScreenFrame = false
     private var reconnectWork: DispatchWorkItem?
@@ -749,7 +776,6 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var pendingRGB: [UInt8] = []
     private var hasPendingRGB = false
     private var drainScheduled = false
-    private var consumeRGBScratch: [UInt8] = []
     private var smoothOutScratch: [UInt8] = []
     private var packetScratch = Data()
     private var frameGate = DDPFrameGate(keepAliveInterval: 0.5)
@@ -764,9 +790,15 @@ public final class WLEDDirectClient: @unchecked Sendable {
         calibration: ColorCalibrationConfig,
         smoothing: SmoothingConfig
     ) {
+        start(server: server, calibration: calibration, smoothing: smoothing, route: .init(), clock: .init())
+    }
+
+    func start(server: WLEDServerConfig, calibration: ColorCalibrationConfig, smoothing: SmoothingConfig,
+               route: WLEDOutputRoute, clock: LEDOutputClock) {
         queue.async { [weak self] in
             guard let self else { return }
             self.serverConfig = server
+            self.clock = clock
             self.calibration = calibration
             self.smoothingConfig = smoothing
             self.lut = ColorLUT(calibration: calibration)
@@ -774,6 +806,11 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.pausedForOverride = false
             self.frameGate.reset()
             self.paramLock.withLock {
+                self.route = route
+                self.latencySamples.removeAll()
+                self.sampleGeneration &+= 1
+                self.hasPendingRGB = false
+                self.snapshotCalibration = calibration
                 self.snapshotLayout = server.layout
                 self.snapshotLUT = self.lut
                 self.snapshotSmoothingEnabled = smoothing.enabled
@@ -785,6 +822,10 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.smoothingEngine.reset()
 
             self.latestRGB.removeAll()
+            self.latestFloat.removeAll()
+            self.latestTime = 0
+            self.timedFrame = 0
+            self.invalidateOutput()
             self.reconnectDelay = 1
             self.connectUDP()
         }
@@ -795,6 +836,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         reconnectWork?.cancel()
         stopTimer()
         connection?.cancel()
+        invalidateOutput()
         frameGate.reset()
         hasQueuedInitialScreenFrame = false
         paramLock.withLock { startupEvidence = nil }
@@ -849,6 +891,9 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 self.lut = ColorLUT(calibration: calibration)
             }
             self.paramLock.withLock {
+                self.sampleGeneration &+= 1
+                self.hasPendingRGB = false
+                self.snapshotCalibration = calibration
                 self.snapshotLayout = layout
                 if calibrationChanged {
                     self.snapshotLUT = self.lut
@@ -858,6 +903,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.frameGate.reset()
             if layoutChanged || calibrationChanged {
                 self.latestRGB.removeAll()
+                self.latestFloat.removeAll()
+                self.invalidateOutput()
                 self.hasQueuedInitialScreenFrame = false
                 self.smoothingEngine.reset()
             }
@@ -866,6 +913,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             let enabledChanged = self.smoothingConfig.enabled != smoothing.enabled
             self.smoothingConfig = smoothing
             if enabledChanged {
+                self.invalidateOutput()
                 self.hasQueuedInitialScreenFrame = false
                 self.smoothingEngine.reset()
             }
@@ -884,8 +932,11 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.frameGate.reset()
             self.hasQueuedInitialScreenFrame = false
             self.latestRGB.removeAll()
+            self.latestFloat.removeAll()
+            self.invalidateOutput()
             self.smoothingEngine.reset()
             self.paramLock.withLock {
+                self.sampleGeneration &+= 1
                 self.snapshotActive = self.isRunning && !paused
                 self.startupEvidence = nil
                 if paused {
@@ -1017,7 +1068,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
             self.frameGate.reset()
-            self.sendRGB(rgbBytes, force: true)
+            self.sendRGB(self.route.pattern(rgbBytes), force: true)
         }
     }
 
@@ -1040,6 +1091,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
         frameGate.reset()
         hasQueuedInitialScreenFrame = false
         latestRGB.removeAll()
+        latestFloat.removeAll()
+        invalidateOutput()
         paramLock.withLock {
             snapshotActive = false
             startupEvidence = nil
@@ -1061,31 +1114,42 @@ public final class WLEDDirectClient: @unchecked Sendable {
         srcWidth: Int,
         srcHeight: Int,
         bytesPerRow: Int,
-        border: DetectedBorder
+        border: DetectedBorder,
+        hdr: [SIMD3<Float>]? = nil,
+        pqExposure: Double? = nil,
+        captured: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        let (active, layout, lut) = paramLock.withLock {
-            (snapshotActive, snapshotLayout, snapshotLUT)
+        let (active, layout, lut, color, output, revision) = paramLock.withLock {
+            (snapshotActive, snapshotLayout, snapshotLUT, snapshotCalibration, route, sampleGeneration)
         }
-        guard active, srcWidth > 0, srcHeight > 0 else { return }
+        guard active, srcWidth > 0, srcHeight > 0,
+              output.length == nil || output.length == layout.outputLEDCount else { return }
 
         captureSampleLock.lock()
-        WLEDDDPProtocol.sampleEdgeLEDsBGRA(
-            baseAddress: baseAddress,
-            srcWidth: srcWidth,
-            srcHeight: srcHeight,
-            bytesPerRow: bytesPerRow,
-            border: border,
-            layout: layout,
-            lut: lut,
-            scratch: &captureBaseScratch,
-            into: &captureRGBScratch
-        )
-        let isEmpty = captureRGBScratch.isEmpty
+        let precise = color.highPrecision == true || color.cube != nil || pqExposure != nil || hdr != nil || output.channels == 4
+        if precise {
+            sampler.sample(base: baseAddress, width: srcWidth, height: srcHeight, stride: bytesPerRow,
+                           hdr: hdr, pqExposure: pqExposure, border: border, layout: layout, calibration: color,
+                           whiteMix: output.whiteMix, into: &sampleFloat)
+        } else {
+            WLEDDDPProtocol.sampleEdgeLEDsBGRA(
+                baseAddress: baseAddress, srcWidth: srcWidth, srcHeight: srcHeight,
+                bytesPerRow: bytesPerRow, border: border, layout: layout, lut: lut,
+                scratch: &captureBaseScratch, into: &captureRGBScratch
+            )
+        }
         var shouldDispatch = false
-        if !isEmpty {
+        if precise ? !sampleFloat.isEmpty : !captureRGBScratch.isEmpty {
             shouldDispatch = paramLock.withLock { () -> Bool in
-                guard snapshotActive else { return false }
-                swap(&pendingRGB, &captureRGBScratch)
+                guard snapshotActive, sampleGeneration == revision else { return false }
+                pendingTime = captured
+                if precise {
+                    swap(&pendingFloat, &sampleFloat)
+                    pendingRGB.removeAll(keepingCapacity: true)
+                } else {
+                    swap(&pendingRGB, &captureRGBScratch)
+                    pendingFloat.removeAll(keepingCapacity: true)
+                }
                 hasPendingRGB = true
                 if !drainScheduled {
                     drainScheduled = true
@@ -1125,35 +1189,87 @@ public final class WLEDDirectClient: @unchecked Sendable {
     }
 
     private func drainPendingFrame() {
-        let gotFrame = paramLock.withLock { () -> Bool in
+        let frame = paramLock.withLock { () -> ([UInt8], [Double], UInt64)? in
             drainScheduled = false
-            guard hasPendingRGB else { return false }
-            swap(&consumeRGBScratch, &pendingRGB)
+            guard hasPendingRGB else { return nil }
             hasPendingRGB = false
-            return true
+            return (pendingRGB, pendingFloat, pendingTime)
         }
-        guard gotFrame, isRunning, !pausedForOverride, !consumeRGBScratch.isEmpty else { return }
+        guard let (bytes, values, stamp) = frame, isRunning, !pausedForOverride else { return }
+        let due = clock.deadline(stamp)
+        if scheduled.isEmpty && due <= DispatchTime.now().uptimeNanoseconds {
+            consume(bytes, values, stamp)
+            return
+        }
+        // At 120 fps and 500 ms of compensation at most 62 frames are needed.
+        if scheduled.count >= 64 { scheduled.removeFirst() }
+        scheduled.append(ScheduledFrame(due: due, stamp: stamp, bytes: bytes, values: values))
+        if scheduled.count == 1 { armDeadline() }
+    }
 
-        latestRGB = consumeRGBScratch
+    private func armDeadline() {
+        guard let first = scheduled.first else { return }
+        if deadlineTimer == nil {
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            timer.setEventHandler { [weak self] in self?.deliverDueFrame() }
+            deadlineTimer = timer
+            timer.resume()
+        }
+        deadlineTimer?.schedule(deadline: DispatchTime(uptimeNanoseconds: first.due), leeway: .microseconds(100))
+    }
+
+    private func deliverDueFrame() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        // If the process was descheduled, skip expired frames rather than flooding WLED.
+        if let index = scheduled.lastIndex(where: { $0.due <= now }) {
+            let frame = scheduled[index]
+            scheduled.removeFirst(index + 1)
+            consume(frame.bytes, frame.values, frame.stamp)
+        }
+        armDeadline()
+    }
+
+    private func invalidateOutput() {
+        epoch &+= 1
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        scheduled.removeAll(keepingCapacity: true)
+    }
+
+    private func consume(_ bytes: [UInt8], _ values: [Double], _ stamp: UInt64) {
+        guard isRunning, !pausedForOverride, stamp >= latestTime else { return }
+        latestTime = stamp
+        latestRGB = bytes
+        latestFloat = values
         if !hasQueuedInitialScreenFrame {
-            // UDP 未就绪时只缓存最新画面；不要让未发送的帧提前推进平滑。
             sendInitialScreenFrameIfReady()
         } else if smoothingConfig.enabled {
-            smoothingEngine.setTarget(consumeRGBScratch)
+            if values.isEmpty { smoothingEngine.setTarget(bytes) }
+            else { smoothingEngine.setFloatingTarget(values) }
         } else {
-            sendRGB(consumeRGBScratch, force: false)
+            quantizeIfNeeded()
+            sendRGB(latestRGB, force: false)
         }
+    }
+
+    private func quantizeIfNeeded() {
+        guard !latestFloat.isEmpty else { return }
+        if latestRGB.count != latestFloat.count { latestRGB = Array(repeating: 0, count: latestFloat.count) }
+        for i in latestFloat.indices { latestRGB[i] = UInt8(clamping: Int(latestFloat[i].rounded())) }
     }
 
     private func sendInitialScreenFrameIfReady() {
         guard isRunning, !pausedForOverride, !hasQueuedInitialScreenFrame,
-              connection?.state == .ready, !latestRGB.isEmpty else { return }
-
+              connection?.state == .ready, !latestRGB.isEmpty || !latestFloat.isEmpty else { return }
         if smoothingConfig.enabled {
-            guard smoothingEngine.prime(latestRGB, now: ProcessInfo.processInfo.systemUptime,
-                                        config: smoothingConfig, into: &smoothOutScratch) else { return }
+            smoothingEngine.reset()
+            if latestFloat.isEmpty { smoothingEngine.setTarget(latestRGB) }
+            else { smoothingEngine.setFloatingTarget(latestFloat) }
+            guard smoothingEngine.step(now: ProcessInfo.processInfo.systemUptime, config: smoothingConfig,
+                                       into: &smoothOutScratch).hasData else { return }
             sendRGB(smoothOutScratch, force: true)
         } else {
+            quantizeIfNeeded()
             sendRGB(latestRGB, force: true)
         }
         hasQueuedInitialScreenFrame = true
@@ -1167,6 +1283,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
         guard !sampled.isEmpty else { return }
         let shouldDispatch = paramLock.withLock { () -> Bool in
             guard snapshotActive else { return false }
+            pendingTime = DispatchTime.now().uptimeNanoseconds
+            pendingFloat.removeAll()
             pendingRGB = sampled
             hasPendingRGB = true
             guard !drainScheduled else { return false }
@@ -1181,7 +1299,9 @@ public final class WLEDDirectClient: @unchecked Sendable {
         let hz = smoothingConfig.enabled ? max(15.0, min(90.0, smoothingConfig.updateFrequencyHz)) : 2.0
         let interval = DispatchTimeInterval.microseconds(Int((1_000_000.0 / hz).rounded()))
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(2))
+        let tick = UInt64((1_000_000 / hz).rounded()) * 1000
+        let start = clock.nextTick(DispatchTime.now().uptimeNanoseconds, interval: tick)
+        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: start), repeating: interval, leeway: .microseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.pausedForOverride else { return }
             if !self.hasQueuedInitialScreenFrame {
@@ -1218,10 +1338,17 @@ public final class WLEDDirectClient: @unchecked Sendable {
         paramLock.withLock { startupEvidence }
     }
 
-    private func recordCompletedFrame(connection conn: NWConnection) {
+    private func recordCompletedFrame(connection conn: NWConnection, stamp: UInt64, revision: UInt64) {
+        guard revision == epoch else { return }
         // Local UDP completion is not a remote acknowledgement. It gates the subsequent HTTP check.
         if isRunning && !pausedForOverride {
             paramLock.withLock {
+                if stamp > timedFrame {
+                    timedFrame = stamp
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1_000_000
+                    if latencySamples.count >= 120 { latencySamples.removeFirst() }
+                    latencySamples.append(elapsed)
+                }
                 if startupEvidence == nil {
                     var localIP: String?
                     if case let .hostPort(host, _)? = conn.currentPath?.localEndpoint {
@@ -1251,6 +1378,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         sequence = (sequence &+ 1) & 0x0F
         if sequence == 0 { sequence = 1 }
 
+        let stamp = pausedForOverride ? 0 : latestTime, revision = epoch
         let total = rgbBytes.count
         if total <= WLEDDDPProtocol.maxPayloadBytes {
             // 常见 <= 480 颗灯珠：单包原地覆写复用 `packetScratch`，零堆分配
@@ -1260,23 +1388,24 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 length: total,
                 sequence: seq,
                 isLast: true,
+                rgbw: route.channels == 4, baseOffset: route.offset,
                 into: &packetScratch
             )
             conn.send(content: packetScratch, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
                 if let error { self.recoverUDP(reason: error.localizedDescription) }
-                else { self.recordCompletedFrame(connection: conn) }
+                else { self.recordCompletedFrame(connection: conn, stamp: stamp, revision: revision) }
             })
             return
         }
 
-        let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq)
+        let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq, rgbw: route.channels == 4, baseOffset: route.offset)
         for (idx, packet) in packets.enumerated() {
             let isLast = idx == packets.count - 1
             conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
                 if let error { self.recoverUDP(reason: error.localizedDescription) }
-                else if isLast { self.recordCompletedFrame(connection: conn) }
+                else if isLast { self.recordCompletedFrame(connection: conn, stamp: stamp, revision: revision) }
             })
         }
     }
