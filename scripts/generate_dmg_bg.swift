@@ -6,6 +6,7 @@ import Foundation
 // - No outer rounded frames around icons (clean Apple-native aesthetic)
 // - Soft pearl-silver atmospheric background so both dark WGlow icon & Finder black labels pop clearly
 let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Resources/dmg_background.png"
+let version = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "0.1.9"
 let W = 1320
 let H = 800
 let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -99,7 +100,7 @@ func drawCenteredText(_ text: String, centerY: CGFloat, size: CGFloat, weight: N
 
 drawCenteredText("安装 WGlow", centerY: h - 102, size: 52, weight: .bold, color: NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.18, alpha: 1.0))
 drawCenteredText("将 WGlow 拖入右侧 Applications 文件夹即可完成安装", centerY: h - 148, size: 25, weight: .regular, color: NSColor(calibratedRed: 0.28, green: 0.32, blue: 0.42, alpha: 1.0))
-drawCenteredText("v0.1.9  ·  macOS 14.0+  ·  原生 Apple Silicon 低功耗流光溢彩", centerY: 42, size: 20, weight: .medium, color: NSColor(calibratedRed: 0.42, green: 0.46, blue: 0.56, alpha: 1.0))
+drawCenteredText("v\(version)  ·  macOS 14.0+  ·  原生 Apple Silicon 低功耗流光溢彩", centerY: 42, size: 20, weight: .medium, color: NSColor(calibratedRed: 0.42, green: 0.46, blue: 0.56, alpha: 1.0))
 
 NSGraphicsContext.restoreGraphicsState()
 

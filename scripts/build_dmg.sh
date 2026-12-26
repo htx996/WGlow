@@ -2,42 +2,42 @@
 set -euo pipefail
 
 APP_NAME="WGlow"
-VERSION="0.1.9"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-BG_PNG="$ROOT_DIR/Resources/dmg_background.png"
 ICON_FILE="$ROOT_DIR/Resources/AppIcon_Light.icns"
-DMG_STAGING="$DIST_DIR/dmg_staging"
-TEMP_DMG="$DIST_DIR/${APP_NAME}-temp.dmg"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-${ARCH}.dmg"
 MOUNT_DIR="/Volumes/$APP_NAME"
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
     "$ROOT_DIR/scripts/build_app.sh" "$@"
 fi
 
-# Finder targets volumes by name. Never detach or style an already mounted installer.
-if [[ -d "$MOUNT_DIR" || "${WGLOW_SIMPLE_DMG:-0}" == "1" ]]; then
-    staging="$(mktemp -d "$DIST_DIR/installer.XXXXXX")"
-    trap 'rm -rf "$staging"' EXIT
-    ditto "$APP_BUNDLE" "$staging/$APP_NAME.app"
-    ln -s /Applications "$staging/Applications"
-    hdiutil create -volname "$APP_NAME" -srcfolder "$staging" -format UDZO -imagekey zlib-level=9 -ov "$DMG_PATH"
-    hdiutil verify "$DMG_PATH"
-    exit 0
+# Never detach a user's disk or silently substitute a plain installer.
+if [[ -e "$MOUNT_DIR" ]]; then
+    echo "Error: $MOUNT_DIR is in use. Eject the existing installer before packaging." >&2
+    exit 1
 fi
-
-if [[ ! -f "$BG_PNG" || "$ROOT_DIR/scripts/generate_dmg_bg.swift" -nt "$BG_PNG" ]]; then
-    swift "$ROOT_DIR/scripts/generate_dmg_bg.swift" "$BG_PNG"
-fi
+test -s "$ICON_FILE"
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
+DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
+WORK_DIR="$(mktemp -d "$DIST_DIR/installer.XXXXXX")"
+DMG_STAGING="$WORK_DIR/staging"
+TEMP_DMG="$WORK_DIR/writable.dmg"
+OUTPUT="$WORK_DIR/$APP_NAME.dmg"
+MOUNTED=0
+cleanup_installer() {
+    if [[ "$MOUNTED" == 1 ]]; then
+        hdiutil detach "$MOUNT_DIR" || return 1
+    fi
+    rm -rf "$WORK_DIR"
+}
+trap cleanup_installer EXIT
 
 echo "==> Preparing DMG staging directory..."
-rm -rf "$DMG_STAGING" "$TEMP_DMG" "$DMG_PATH"
 mkdir -p "$DMG_STAGING/.background"
-cp -R "$APP_BUNDLE" "$DMG_STAGING/"
-cp "$BG_PNG" "$DMG_STAGING/.background/background.png"
+ditto "$APP_BUNDLE" "$DMG_STAGING/$APP_NAME.app"
+swift "$ROOT_DIR/scripts/generate_dmg_bg.swift" "$DMG_STAGING/.background/background.png" "$VERSION"
 ln -s /Applications "$DMG_STAGING/Applications"
 
 echo "==> Creating temporary read-write DMG..."
@@ -50,19 +50,21 @@ hdiutil create \
 
 echo "==> Mounting temporary DMG to configure Finder wizard layout..."
 hdiutil attach "$TEMP_DMG" -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR"
+MOUNTED=1
 
 # Hide .background directory from Finder
 chflags hidden "$MOUNT_DIR/.background" || true
 
 # Apply custom Finder window layout, background image, and icon positions via AppleScript
-osascript << EOF || echo "Warning: Finder layout styling skipped."
+osascript << EOF
 tell application "Finder"
     tell disk "$APP_NAME"
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
         set statusbar visible of container window to false
-        set the bounds of container window to {260, 180, 920, 580}
+        -- Reserve the 32 pt Finder title bar above the 660 x 400 pt artwork.
+        set the bounds of container window to {260, 180, 920, 612}
         set viewOptions to the icon view options of container window
         set arrangement of viewOptions to not arranged
         set icon size of viewOptions to 120
@@ -80,31 +82,30 @@ end tell
 EOF
 
 # Set custom volume icon AFTER Finder osascript (Finder deletes .VolumeIcon.icns and clears the C flag during update on APFS)
-if [[ -f "$ICON_FILE" ]]; then
-    cp "$ICON_FILE" "$MOUNT_DIR/.VolumeIcon.icns"
-    chflags hidden "$MOUNT_DIR/.VolumeIcon.icns"
-    /usr/bin/SetFile -a C "$MOUNT_DIR"
-    test -s "$MOUNT_DIR/.VolumeIcon.icns"
-    if [[ "$(/usr/bin/GetFileInfo -aC "$MOUNT_DIR")" != "1" ]]; then
-        echo "Error: Failed to set custom volume icon flag on $MOUNT_DIR" >&2
-        exit 1
-    fi
-fi
+cp "$ICON_FILE" "$MOUNT_DIR/.VolumeIcon.icns"
+chflags hidden "$MOUNT_DIR/.VolumeIcon.icns"
+/usr/bin/SetFile -a C "$MOUNT_DIR"
+cmp "$ICON_FILE" "$MOUNT_DIR/.VolumeIcon.icns"
+test "$(/usr/bin/GetFileInfo -aC "$MOUNT_DIR")" = 1
+test -s "$MOUNT_DIR/.DS_Store"
 
 sync
-hdiutil detach "$MOUNT_DIR" -force || hdiutil detach "$MOUNT_DIR"
+hdiutil detach "$MOUNT_DIR"
+MOUNTED=0
 
-echo "==> Compressing final DMG to $DMG_PATH..."
-hdiutil convert "$TEMP_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG_PATH"
-rm -rf "$DMG_STAGING" "$TEMP_DMG"
+echo "==> Compressing final DMG..."
+hdiutil convert "$TEMP_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUTPUT"
+hdiutil verify "$OUTPUT"
 
-# Also apply custom icon to the .dmg file itself
-if [[ -f "$ICON_FILE" ]]; then
-    swift -e "import AppKit; if let img = NSImage(contentsOfFile: \"$ICON_FILE\") { NSWorkspace.shared.setIcon(img, forFile: \"$DMG_PATH\", options: []) }" || true
-fi
-
-echo "==> Verifying DMG..."
-hdiutil verify "$DMG_PATH"
-
-echo "==> Done! Installer package created at:"
-echo "    $DMG_PATH"
+# The outer Finder icon is stored in a resource fork on the local file.
+swift - "$ICON_FILE" "$OUTPUT" <<'SWIFT'
+import AppKit
+guard let icon = NSImage(contentsOfFile: CommandLine.arguments[1]),
+      NSWorkspace.shared.setIcon(icon, forFile: CommandLine.arguments[2], options: []) else {
+    fatalError("Could not apply installer icon")
+}
+SWIFT
+test "$(/usr/bin/GetFileInfo -aC "$OUTPUT")" = 1
+xattr -p com.apple.ResourceFork "$OUTPUT" >/dev/null
+mv -f "$OUTPUT" "$DMG_PATH"
+echo "==> Installer created at $DMG_PATH"
