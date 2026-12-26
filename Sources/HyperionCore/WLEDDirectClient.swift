@@ -739,6 +739,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var snapshotLUT = ColorLUT(calibration: ColorCalibrationConfig())
     private var snapshotSmoothingEnabled = false
     private var snapshotActive = false
+    private var startupEvidence: DDPFirstFrameEvidence?
 
     private let captureSampleLock = NSLock()
     private var captureBaseScratch: [(UInt8, UInt8, UInt8)] = []
@@ -775,6 +776,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 self.snapshotLUT = self.lut
                 self.snapshotSmoothingEnabled = smoothing.enabled
                 self.snapshotActive = true
+                self.startupEvidence = nil
                 self.hasPendingRGB = false
                 self.drainScheduled = false
             }
@@ -792,6 +794,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         stopTimer()
         connection?.cancel()
         frameGate.reset()
+        paramLock.withLock { startupEvidence = nil }
         let conn = NWConnection(host: NWEndpoint.Host(server.host), port: port, using: .udp)
         connection = conn
         onStatusChanged?(.connecting)
@@ -802,6 +805,10 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 self.reconnectDelay = 1
                 self.onStatusChanged?(.connected(detail: "UDP 本地就绪 \(server.host):\(server.ddpPort)"))
                 self.startTimer()
+                // If the first capture arrived before UDP became ready, do not wait for the keepalive timer.
+                if !self.pausedForOverride && !self.latestRGB.isEmpty {
+                    self.sendRGB(self.latestRGB, force: true)
+                }
             case .failed(let error), .waiting(let error):
                 self.recoverUDP(reason: error.localizedDescription)
             default: break
@@ -814,6 +821,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         guard isRunning, connection != nil else { return }
         connection?.cancel()
         connection = nil
+        paramLock.withLock { startupEvidence = nil }
         stopTimer()
         onStatusChanged?(.failed(reason))
         reconnectWork?.cancel()
@@ -872,6 +880,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.smoothingEngine.reset()
             self.paramLock.withLock {
                 self.snapshotActive = self.isRunning && !paused
+                self.startupEvidence = nil
                 if paused {
                     self.hasPendingRGB = false
                 }
@@ -1017,6 +1026,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         latestRGB.removeAll()
         paramLock.withLock {
             snapshotActive = false
+            startupEvidence = nil
             hasPendingRGB = false
             drainScheduled = false
         }
@@ -1111,6 +1121,11 @@ public final class WLEDDirectClient: @unchecked Sendable {
         latestRGB = consumeRGBScratch
         if smoothingConfig.enabled {
             smoothingEngine.setTarget(consumeRGBScratch)
+            if sentFrameEvidence() == nil {
+                let (hasData, _) = smoothingEngine.step(now: ProcessInfo.processInfo.systemUptime,
+                    config: smoothingConfig, into: &smoothOutScratch)
+                if hasData { sendRGB(smoothOutScratch, force: false) }
+            }
         } else {
             sendRGB(consumeRGBScratch, force: false)
         }
@@ -1167,6 +1182,30 @@ public final class WLEDDirectClient: @unchecked Sendable {
         outputTimer = nil
     }
 
+    func sentFrameEvidence() -> DDPFirstFrameEvidence? {
+        paramLock.withLock { startupEvidence }
+    }
+
+    private func recordCompletedFrame(connection conn: NWConnection) {
+        // Local UDP completion is not a remote acknowledgement. It gates the subsequent HTTP check.
+        if isRunning && !pausedForOverride {
+            paramLock.withLock {
+                if startupEvidence == nil {
+                    var localIP: String?
+                    if case let .hostPort(host, _)? = conn.currentPath?.localEndpoint {
+                        // WLED reports the IPv4 sender in info.lip when available.
+                        if case let .ipv4(address) = host {
+                            let ip = address.rawValue.map { String($0) }.joined(separator: ".")
+                            if ip != "0.0.0.0" { localIP = ip }
+                        }
+                    }
+                    startupEvidence = DDPFirstFrameEvidence(localSourceIP: localIP)
+                }
+            }
+        }
+        onFrameSent?()
+    }
+
     private func sendRGB(_ rgbBytes: [UInt8], force: Bool) {
         guard let conn = connection, conn.state == .ready, !rgbBytes.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1194,7 +1233,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             conn.send(content: packetScratch, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
                 if let error { self.recoverUDP(reason: error.localizedDescription) }
-                else { self.onFrameSent?() }
+                else { self.recordCompletedFrame(connection: conn) }
             })
             return
         }
@@ -1205,7 +1244,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
                 if let error { self.recoverUDP(reason: error.localizedDescription) }
-                else if isLast { self.onFrameSent?() }
+                else if isLast { self.recordCompletedFrame(connection: conn) }
             })
         }
     }

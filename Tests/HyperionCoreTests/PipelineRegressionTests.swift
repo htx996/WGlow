@@ -91,7 +91,7 @@ struct PipelineRegressionTests {
     func finiteDDPTimeout() {
         let preparation = WLEDJSONClient.resumeLiveStreamPayload()
         #expect(preparation["live"] == nil)
-        #expect(preparation["on"] as? Bool == true)
+        #expect(preparation["on"] == nil)
         #expect(preparation["lor"] as? Int == 0)
         #expect(WLEDJSONClient.resumeLiveStreamPayload(disableUDPSync: false)["udpn"] == nil)
         let clear = WLEDJSONClient.clearRealtimeModePayload()

@@ -850,7 +850,7 @@ struct HyperionCoreTests {
 
         // DDP owns its finite realtime timeout; JSON must not pin live:true.
         let payload = WLEDJSONClient.resumeLiveStreamPayload()
-        #expect(payload["on"] as? Bool == true)
+        #expect(payload["on"] == nil)
         #expect(payload["lor"] as? Int == 0)
         #expect(payload["live"] == nil)
         let udpn = payload["udpn"] as? [String: Bool]

@@ -1014,26 +1014,104 @@ public final class AppController: ObservableObject {
         }
 
         guard lifecycleGeneration == generation else { return }
-        // 未成功启动的采集组不得继续占用灯带。
+
+        // Only the first actual DDP frame may wake an off WLED. Its HTTP power bit is
+        // updated after the receiver reports DDP active, avoiding the old preset flash.
+        let captureFailedIDs = Set(failedIDs)
+        let targets = enabledInstances.filter { inst in
+            inst.backendKind == .wled && !captureFailedIDs.contains(inst.id)
+                && runners[inst.id]?.wledClient != nil
+        }
+        let confirmations = await withTaskGroup(of: (UUID, String?, Bool).self,
+                                               returning: [(UUID, String?, Bool)].self) { tasks in
+            for inst in targets {
+                guard let runner = runners[inst.id], let client = runner.wledClient else { continue }
+                tasks.addTask { @MainActor [weak self] in
+                    guard let self else { return (inst.id, "启动已取消", false) }
+                    do {
+                        try await self.wledJSONClient.confirmDDPAndEnablePower(
+                            config: inst.wled,
+                            sentFrame: { client.sentFrameEvidence() },
+                            checkCurrent: {
+                                guard self.lifecycleGeneration == generation, self.captureRequested,
+                                      self.isReadyToStart, self.runners[inst.id] === runner,
+                                      self.config.instances.contains(where: {
+                                          $0.id == inst.id && $0.isEnabled && $0.backendKind == .wled && $0.wled == inst.wled
+                                      }) else { throw CancellationError() }
+                            }
+                        )
+                        return (inst.id, nil, false)
+                    } catch {
+                        let foreign: Bool
+                        if let wledError = error as? WLEDJSONError, case .differentRealtimeSource = wledError { foreign = true }
+                        else { foreign = false }
+                        return (inst.id, error.localizedDescription, foreign)
+                    }
+                }
+            }
+            var results: [(UUID, String?, Bool)] = []
+            for await result in tasks { results.append(result) }
+            return results
+        }
+
+        guard lifecycleGeneration == generation else { return }
+        var foreignSources = Set<UUID>()
+        for (id, error, foreign) in confirmations {
+            if let error {
+                failedIDs.append(id)
+                if foreign { foreignSources.insert(id) }
+                updateRuntime(id: id) {
+                    $0.status = .failed(error)
+                    $0.lastError = error
+                    $0.needsWLEDLiveTakeover = foreign
+                }
+            }
+        }
+
+        // 不让任何确认失败的实例继续发送帧或占用设备。
         for id in failedIDs {
+            guard lifecycleGeneration == generation else { return }
             if let runner = runners.removeValue(forKey: id) { await runner.stopAndWait() }
-            await releaseWLEDLease(id: id)
+            if foreignSources.contains(id) {
+                // A different stream appeared during acquisition; do not clear its live mode
+                // or change its power state. Restore only the UDP notification flags we changed.
+                if let lease = wledLeases.removeValue(forKey: id), let sync = lease.original.udpSync {
+                    do {
+                        try await wledJSONClient.setState(["udpn": ["send": sync.send, "recv": sync.recv]], config: lease.server)
+                    } catch {
+                        updateRuntime(id: id) { $0.lastError = "其他实时源已接管；UDP 同步恢复失败：\(error.localizedDescription)" }
+                    }
+                }
+            } else {
+                await releaseWLEDLease(id: id)
+            }
         }
         guard lifecycleGeneration == generation else { return }
+
+        // All runners in a failed group are stopped before releasing the shared SCStream.
+        // Never mutate the frozen capture-thread runner arrays while streaming.
+        for group in Array(streamGroups.values) where group.memberInstanceIDs.allSatisfy({ runners[$0] == nil }) {
+            streamGroups.removeValue(forKey: group.signature)
+            await group.captureManager.stop()
+        }
+        guard lifecycleGeneration == generation else { return }
+        startedCount = streamGroups.count
         activeStreamCount = startedCount
         isCapturing = startedCount > 0
         updateStatsTimerState()
-        if !failedIDs.isEmpty {
+        if !captureFailedIDs.isEmpty {
             scheduleCaptureRecovery(reason: globalError ?? "采集组启动失败")
         } else if startedCount == 0 {
             if enabledInstances.contains(where: { state(for: $0.id).needsWLEDLiveTakeover }) {
                 globalError = "WLED 实时模式冲突，请停止其他实时源或手动接管。"
             } else {
-                globalError = "未能启动任何输出。请检查设备状态与网络。"
+                globalError = enabledInstances.compactMap { state(for: $0.id).lastError }.first
+                    ?? "未能启动任何输出。请检查设备状态与网络。"
             }
             captureRequested = false
         } else {
             if recoveryTask == nil { recoveryDelay = 1 }
+            if !failedIDs.isEmpty { globalError = "部分 WLED 输出未确认实时接收，其他输出仍在运行。" }
             for inst in enabledInstances where runners[inst.id] != nil {
                 Task { [weak self] in await self?.refreshDeviceInfo(for: inst.id) }
             }
