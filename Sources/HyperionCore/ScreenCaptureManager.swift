@@ -140,9 +140,10 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         if config.dynamicRange == .hdrPQ {
             guard Self.supportsHDRCapture else { throw ScreenCaptureError.unsupportedHDR }
             if #available(macOS 15.0, *) {
+                guard CGColorSpace(name: CGColorSpace.displayP3_PQ) != nil else { throw ScreenCaptureError.unsupportedHDR }
                 streamConfig.captureDynamicRange = .hdrCanonicalDisplay
                 streamConfig.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked
-                streamConfig.colorSpaceName = CGColorSpace.displayP3_PQ_EOTF
+                streamConfig.colorSpaceName = CGColorSpace.displayP3_PQ
             }
         } else {
             streamConfig.pixelFormat = kCVPixelFormatType_32BGRA

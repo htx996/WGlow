@@ -33,3 +33,5 @@
 实验 HDR 的真实硬件验证、自动/自适应 tone mapping / 3D LUT 与全浮点采样、区域映射预计算、RGBW 与 WLED 分段、源优先级仲裁及持久化设备恢复日志、网络身份识别（IP 与 mDNS 别名）、可控退出/睡眠策略、隔离单组错误、真正的跨设备输出时钟、Keychain 和性能指标。当前手动效果/电源控制的并发仲裁与退出后恢复记录仍需完善；不宣称已通过实机测试。
 
 HDR API 参考：[Apple WWDC24 Capture HDR content with ScreenCaptureKit](https://developer.apple.com/videos/play/wwdc2024/10088/)；[pixelFormat](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/pixelformat)。
+
+CI push 构建通过后使用原 build_app.sh 打包 ad-hoc 签名测试 App，生成简单拖拽安装 DMG、验证镜像并作为 Actions artifact 上传（14 天保留）。不会创建正式 Release，正式安装器设计脚本未修改；测试版未公证。
