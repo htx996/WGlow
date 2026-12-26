@@ -421,17 +421,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.flushConfigSave()
 
         Task { @MainActor in
-            let done = Task {
-                await self.controller.shutdownAndTurnOffWLEDs()
-            }
-            let timeout = Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                done.cancel()
-            }
-            await done.value
-            timeout.cancel()
+            // 等待设备归还；HTTP 客户端本身具有请求超时。
+            await self.controller.shutdownAndTurnOffWLEDs()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 }
+

@@ -98,8 +98,6 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         let selectedDisplay: SCDisplay?
         if let targetID = config.displayID {
             selectedDisplay = content.displays.first { $0.displayID == targetID }
-                ?? content.displays.first { $0.displayID == mainID }
-                ?? content.displays.first
         } else {
             selectedDisplay = content.displays.first { $0.displayID == mainID }
                 ?? content.displays.first
@@ -125,6 +123,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
 
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.showsCursor = config.showsCursor
         streamConfig.queueDepth = 3
         let fps = max(1, min(120, config.maxFPS))
@@ -166,13 +165,15 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                     var statusRaw: Int = 0
                     if CFNumberGetValue(unsafeBitCast(cfVal, to: CFNumber.self), .nsIntegerType, &statusRaw),
                        let status = SCFrameStatus(rawValue: statusRaw),
-                       status != .complete {
+                       status != .complete && status != .started {
                         return
                     }
                 }
             }
         }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(pixelBuffer) > 0, CVPixelBufferGetHeight(pixelBuffer) > 0 else { return }
         onFrame?(pixelBuffer)
     }
 
@@ -200,3 +201,4 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 }
+

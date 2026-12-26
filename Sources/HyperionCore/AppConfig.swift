@@ -141,19 +141,19 @@ public struct WLEDLayoutConfig: Codable, Equatable, Sendable {
         if leadingBlacklistCount > 0 && physicalIndex >= 0 && physicalIndex < leadingBlacklistCount {
             return true
         }
-        if blacklistCount > 0 && physicalIndex >= blacklistStart && physicalIndex < blacklistStart + blacklistCount {
+        if blacklistCount > 0 && blacklistStart >= 0 && physicalIndex >= blacklistStart && physicalIndex - blacklistStart < blacklistCount {
             return true
         }
         return false
     }
 
     public var totalLEDs: Int {
-        max(0, topCount) + max(0, rightCount) + max(0, bottomCount) + max(0, leftCount)
+        [topCount, rightCount, bottomCount, leftCount].reduce(0) { $0 + max(0, min(4096, $1)) }
     }
 
     /// 实际发送给 WLED 的灯珠数（包含末尾黑名单补黑）
     public var outputLEDCount: Int {
-        max(totalLEDs, hardwareLEDCount)
+        max(totalLEDs, min(16384, hardwareLEDCount))
     }
 
     public var normalizedStartOffset: Int {
@@ -164,7 +164,23 @@ public struct WLEDLayoutConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// 区域取色算法。旧配置缺省时保留原本 RGB 平均行为。
+public enum ColorSamplingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case mean, linearLight, meanSquared
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .mean: return "标准 RGB 平均"
+        case .linearLight: return "线性光平均（SDR）"
+        case .meanSquared: return "均方根平均（高光增强）"
+        }
+    }
+}
+
 public struct ColorCalibrationConfig: Codable, Equatable, Sendable {
+    /// 可选字段确保旧配置、备份可直接读取。
+    public var samplingMode: ColorSamplingMode?
+
     /// 亮度（0.0 - 1.0）
     public var brightness: Double
     /// 独立 RGB Gamma（0.5 - 4.0）
@@ -189,7 +205,8 @@ public struct ColorCalibrationConfig: Codable, Equatable, Sendable {
         gainGreen: Double = 1.0,
         gainBlue: Double = 1.0,
         saturation: Double = 1.0,
-        blackThreshold: UInt8 = 0
+        blackThreshold: UInt8 = 0,
+        samplingMode: ColorSamplingMode? = nil
     ) {
         self.brightness = brightness
         self.gammaRed = gammaRed
@@ -200,10 +217,18 @@ public struct ColorCalibrationConfig: Codable, Equatable, Sendable {
         self.gainBlue = gainBlue
         self.saturation = saturation
         self.blackThreshold = blackThreshold
+        self.samplingMode = samplingMode
     }
 }
 
+public enum SmoothingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case exponential, linear
+    public var id: String { rawValue }
+    public var displayName: String { self == .linear ? "线性（固定收敛时间）" : "指数（时间常数）" }
+}
+
 public struct SmoothingConfig: Codable, Equatable, Sendable {
+    public var mode: SmoothingMode?
     public var enabled: Bool
     /// 过渡时间常数（毫秒，20 - 600，越大越柔顺）
     public var timeMs: Double
@@ -216,12 +241,14 @@ public struct SmoothingConfig: Codable, Equatable, Sendable {
         enabled: Bool = false,
         timeMs: Double = 140,
         updateFrequencyHz: Double = 45,
-        minOutputValue: UInt8 = 0
+        minOutputValue: UInt8 = 0,
+        mode: SmoothingMode? = nil
     ) {
         self.enabled = enabled
         self.timeMs = timeMs
         self.updateFrequencyHz = updateFrequencyHz
         self.minOutputValue = minOutputValue
+        self.mode = mode
     }
 }
 
@@ -469,16 +496,23 @@ public struct AppConfig: Codable, Equatable, Sendable {
     private static let storageKey = "com.hyperionswift.config.v3"
 
     public static func load() -> AppConfig {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(AppConfig.self, from: data),
-              !decoded.instances.isEmpty else {
-            return AppConfig()
+        guard let data = UserDefaults.standard.data(forKey: storageKey) else { return AppConfig(autoStartCaptureOnLaunch: false) }
+        guard let decoded = try? JSONDecoder().decode(AppConfig.self, from: data),
+              (try? decoded.validate()) != nil else {
+            // 不允许异常的持久化配置自动接管默认 IP。
+            return AppConfig(autoStartCaptureOnLaunch: false)
         }
-        return decoded
+        var normalized = decoded
+        var ids = Set<UUID>()
+        for i in normalized.instances.indices where !ids.insert(normalized.instances[i].id).inserted {
+            normalized.instances[i].id = UUID()
+            ids.insert(normalized.instances[i].id)
+        }
+        return normalized
     }
 
     public func save() {
-        if let data = try? JSONEncoder().encode(self) {
+        if (try? validate()) != nil, let data = try? JSONEncoder().encode(self) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
     }
@@ -493,6 +527,67 @@ public struct AppConfig: Codable, Equatable, Sendable {
                 return "配置文件中没有包含任何输出实例。"
             case .invalidFormat(let msg):
                 return "配置文件格式无效：\(msg)"
+            }
+        }
+    }
+
+    /// 校验 UI、导入及已保存配置，防止传输长度溢出和重复接管同一端点。
+    public func validate() throws {
+        guard !instances.isEmpty else { throw ConfigIOError.emptyInstances }
+        guard instances.count <= 32 else { throw ConfigIOError.invalidFormat("最多支持 32 个输出实例") }
+        var activeEndpoints = Set<String>()
+        func inRange(_ value: Double, _ range: ClosedRange<Double>) -> Bool {
+            value.isFinite && range.contains(value)
+        }
+        for inst in instances {
+            func fail(_ reason: String) -> ConfigIOError { .invalidFormat("\(inst.name)：\(reason)") }
+            let layout = inst.wled.layout
+            let cap = inst.capture
+            let color = inst.calibration
+            let smoothing = inst.smoothing
+            guard [layout.topCount, layout.rightCount, layout.bottomCount, layout.leftCount].allSatisfy({ (0...4096).contains($0) }),
+                  (0...16384).contains(layout.hardwareLEDCount),
+                  [layout.blacklistStart, layout.blacklistCount, layout.leadingBlacklistCount].allSatisfy({ (0...16384).contains($0) }),
+                  (-16384...16384).contains(layout.startOffset),
+                  inRange(layout.hDepthRatio, 0.02...0.35), inRange(layout.vDepthRatio, 0.02...0.35) else {
+                throw fail("灯珠布局超出有效范围")
+            }
+            guard (16...640).contains(cap.targetWidth), (9...360).contains(cap.targetHeight),
+                  (1...120).contains(cap.maxFPS),
+                  [cap.crop.top, cap.crop.bottom, cap.crop.left, cap.crop.right].allSatisfy({ (0...20000).contains($0) }),
+                  (0...64).contains(cap.blackBorder.blurRemoveCnt),
+                  (1...10000).contains(cap.blackBorder.consistentFrameCount),
+                  (0...10000).contains(cap.blackBorder.maxInconsistentCount),
+                  (1...10000).contains(cap.blackBorder.unknownFrameCount),
+                  inRange(cap.blackBorder.maxBorderRatio, 0.05...0.45) else { throw fail("采集参数超出有效范围") }
+            guard inRange(color.brightness, 0...1), inRange(color.saturation, 0...2.5),
+                  [color.gammaRed, color.gammaGreen, color.gammaBlue].allSatisfy({ inRange($0, 0.5...4) }),
+                  [color.gainRed, color.gainGreen, color.gainBlue].allSatisfy({ inRange($0, 0...2) }),
+                  inRange(smoothing.timeMs, 20...600), inRange(smoothing.updateFrequencyHz, 15...90) else {
+                throw fail("色彩或平滑参数超出有效范围")
+            }
+            let host: String
+            let key: String
+            switch inst.backendKind {
+            case .wled:
+                host = inst.wled.host
+                guard inst.wled.httpPort > 0, inst.wled.ddpPort > 0, layout.totalLEDs > 0 else { throw fail("WLED 端口或灯珠数量无效") }
+                key = "wled:\(host.lowercased()):\(inst.wled.httpPort)"
+            case .hyperion:
+                host = inst.hyperion.host
+                guard inst.hyperion.flatBufferPort > 0, inst.hyperion.httpPort > 0,
+                      (100...199).contains(inst.hyperion.priority) else { throw fail("Hyperion 端口无效或优先级不在 100...199") }
+                key = "hyperion:\(host.lowercased()):\(inst.hyperion.flatBufferPort):\(inst.hyperion.priority)"
+            }
+            guard !host.isEmpty, host == host.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !host.contains("/"), !host.contains("@"), !host.contains("?"), !host.contains("#"),
+                  host.count <= 253 else { throw fail("主机地址无效") }
+            if inst.isEnabled {
+                guard activeEndpoints.insert(key).inserted else { throw fail("输出端点重复") }
+                if inst.backendKind == .wled {
+                    let ddpKey = "ddp:\(host.lowercased()):\(inst.wled.ddpPort)"
+                    guard activeEndpoints.insert(ddpKey).inserted else { throw fail("DDP 输出端点重复") }
+                }
             }
         }
     }
@@ -516,6 +611,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
             throw ConfigIOError.emptyInstances
         }
 
+        try decoded.validate()
+
         // 若手动编辑 JSON 导致实例 ID 重复，则自动重新分配唯一 ID
         var seenIDs = Set<UUID>()
         for i in decoded.instances.indices {
@@ -534,3 +631,4 @@ public struct AppConfig: Codable, Equatable, Sendable {
         return decoded
     }
 }
+

@@ -309,8 +309,8 @@ struct SettingsView: View {
                                     controller.config.instances[idx].hyperion.priority = Int32(val)
                                 }
                             ),
-                            minValue: 0,
-                            maxValue: 254
+                            minValue: 100,
+                            maxValue: 199
                         )
                     }
                     SecureField("Auth Token（可选）", text: instanceBinding(selectedID, \.hyperion.authToken, fallback: selectedInst.hyperion.authToken))
@@ -693,6 +693,16 @@ struct SettingsView: View {
     private func colorAndSmoothingTab(index: Int) -> some View {
         Form {
             Section("色彩校准（预计算 LUT 查表，修改即时生效）") {
+                Picker("区域取色", selection: Binding(
+                    get: { controller.config.instances[index].calibration.samplingMode ?? .mean },
+                    set: { controller.config.instances[index].calibration.samplingMode = $0 }
+                )) {
+                    ForEach(ColorSamplingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Text("线性光平均按 sRGB 解码后取色；均方根平均突出亮部。两者均不等同于原生 HDR 采集。")
+                    .font(.caption).foregroundStyle(.secondary)
                 sliderRow("亮度", value: $controller.config.instances[index].calibration.brightness, range: 0.05...1.0, format: "%.2f")
                 sliderRow("饱和度", value: $controller.config.instances[index].calibration.saturation, range: 0.0...2.5, format: "%.2f")
                 sliderRow("Gamma R", value: $controller.config.instances[index].calibration.gammaRed, range: 0.5...4.0, format: "%.2f")
@@ -718,6 +728,14 @@ struct SettingsView: View {
             Section("时间无关平滑引擎") {
                 Toggle("启用平滑过渡", isOn: $controller.config.instances[index].smoothing.enabled)
                 if controller.config.instances[index].smoothing.enabled {
+                    Picker("平滑模式", selection: Binding(
+                        get: { controller.config.instances[index].smoothing.mode ?? .exponential },
+                        set: { controller.config.instances[index].smoothing.mode = $0 }
+                    )) {
+                        ForEach(SmoothingMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
                     sliderRow("过渡时间(ms)", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f")
                     sliderRow("输出频率(Hz)", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f")
                 }
@@ -1474,3 +1492,4 @@ private struct WindowDragArea: NSViewRepresentable {
         }
     }
 }
+

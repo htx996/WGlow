@@ -8,8 +8,40 @@ public struct ColorLUT: Sendable {
     public let bTable: [UInt8]
     public let saturation: Double
     public let applySaturation: Bool
+    public let samplingMode: ColorSamplingMode
+    public let sampleTable: [Int]
+
+    // sRGB EOTF; 16-bit linear values reduce quantization prior to averaging.
+    private static let linearTable = (0..<256).map { value -> Int in
+        let s = Double(value) / 255.0
+        let linear = s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+        return Int((linear * 65535).rounded())
+    }
+    private static let identityTable = Array(0..<256)
+    private static let squaredTable = (0..<256).map { $0 * $0 }
+
+    /// 将区域累积值重新编码为 SDR RGB，再做原有校色。
+    public func finishSample(sum: Int, count: Int) -> UInt8 {
+        guard count > 0 else { return 0 }
+        let mean = Double(sum) / Double(count)
+        let value: Double
+        switch samplingMode {
+        case .mean: value = mean
+        case .meanSquared: value = sqrt(mean)
+        case .linearLight:
+            let l = mean / 65535.0
+            value = (l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1 / 2.4) - 0.055) * 255
+        }
+        return UInt8(max(0, min(255, value.rounded())))
+    }
 
     public init(calibration: ColorCalibrationConfig) {
+        self.samplingMode = calibration.samplingMode ?? .mean
+        switch self.samplingMode {
+        case .mean: self.sampleTable = Self.identityTable
+        case .meanSquared: self.sampleTable = Self.squaredTable
+        case .linearLight: self.sampleTable = Self.linearTable
+        }
         let brightness = max(0.0, min(1.0, calibration.brightness))
         let threshold = Int(calibration.blackThreshold)
         self.saturation = max(0.0, min(2.5, calibration.saturation))
@@ -61,6 +93,9 @@ public final class SmoothingEngine: @unchecked Sendable {
     private var target: [Double] = []
     private var lastUpdateTime: TimeInterval?
     private var converged = false
+    private var previousConfig: SmoothingConfig?
+    private var linearStart: [Double] = []
+    private var linearElapsed: TimeInterval = 0
     private var legacyOutputScratch: [UInt8] = []
 
     public init() {}
@@ -70,6 +105,9 @@ public final class SmoothingEngine: @unchecked Sendable {
         target.removeAll(keepingCapacity: true)
         legacyOutputScratch.removeAll(keepingCapacity: true)
         lastUpdateTime = nil
+        previousConfig = nil
+        linearStart.removeAll(keepingCapacity: true)
+        linearElapsed = 0
         converged = false
     }
 
@@ -77,6 +115,8 @@ public final class SmoothingEngine: @unchecked Sendable {
         if target.count != rgbBytes.count {
             target = rgbBytes.map(Double.init)
             current = target
+            linearStart = current
+            linearElapsed = 0
             converged = false
             return
         }
@@ -89,6 +129,8 @@ public final class SmoothingEngine: @unchecked Sendable {
             }
         }
         if changed {
+            linearStart = current
+            linearElapsed = 0
             converged = false
         }
     }
@@ -111,6 +153,14 @@ public final class SmoothingEngine: @unchecked Sendable {
         }
         lastUpdateTime = now
 
+        if previousConfig != config {
+            if previousConfig?.mode != config.mode || previousConfig?.timeMs != config.timeMs {
+                linearStart = current
+                linearElapsed = 0
+            }
+            previousConfig = config
+            converged = false
+        }
         if converged && out.count == target.count {
             return (true, false)
         }
@@ -139,10 +189,16 @@ public final class SmoothingEngine: @unchecked Sendable {
         // 时间常数 tau = timeMs / 1000.0；alpha = 1 - exp(-dt / tau)
         let tau = max(0.01, config.timeMs / 1000.0)
         let alpha = 1.0 - exp(-dt / tau)
+        let isLinear = config.mode == .linear
+        if linearStart.count != target.count { linearStart = current }
+        if isLinear { linearElapsed += dt }
+        let progress = min(1.0, linearElapsed / tau)
         var maxRemaining = 0.0
 
         for i in 0..<target.count {
-            let next = current[i] + (target[i] - current[i]) * alpha
+            let next = isLinear
+                ? linearStart[i] + (target[i] - linearStart[i]) * progress
+                : current[i] + (target[i] - current[i]) * alpha
             let diff = abs(target[i] - next)
             if diff < 0.25 {
                 current[i] = target[i]
@@ -167,3 +223,4 @@ public final class SmoothingEngine: @unchecked Sendable {
         return hasData ? legacyOutputScratch : nil
     }
 }
+

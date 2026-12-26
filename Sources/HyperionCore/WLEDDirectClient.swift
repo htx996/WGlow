@@ -308,10 +308,10 @@ public enum WLEDDDPProtocol {
 
     /// 返回每颗灯珠在屏幕四边上的归一化位置，按实际发送顺序排列（索引 0 即物理起点灯珠）。
     public static func orderedLEDPositions(layout: WLEDLayoutConfig) -> [LEDPosition] {
-        let topN = max(0, layout.topCount)
-        let rightN = max(0, layout.rightCount)
-        let bottomN = max(0, layout.bottomCount)
-        let leftN = max(0, layout.leftCount)
+        let topN = max(0, min(4096, layout.topCount))
+        let rightN = max(0, min(4096, layout.rightCount))
+        let bottomN = max(0, min(4096, layout.bottomCount))
+        let leftN = max(0, min(4096, layout.leftCount))
         let total = topN + rightN + bottomN + leftN
         guard total > 0 else { return [] }
 
@@ -443,24 +443,23 @@ public enum WLEDDDPProtocol {
                 let row = y * bytesPerRow
                 for x in sx..<ex {
                     let idx = row + x * 4
-                    bSum += Int(ptr[idx])
-                    gSum += Int(ptr[idx + 1])
-                    rSum += Int(ptr[idx + 2])
+                    bSum += lut.sampleTable[Int(ptr[idx])]
+                    gSum += lut.sampleTable[Int(ptr[idx + 1])]
+                    rSum += lut.sampleTable[Int(ptr[idx + 2])]
                     count += 1
                 }
             }
             guard count > 0 else { return (0, 0, 0) }
-            let half = count / 2
-            let avgR = UInt8(max(0, min(255, (rSum + half) / count)))
-            let avgG = UInt8(max(0, min(255, (gSum + half) / count)))
-            let avgB = UInt8(max(0, min(255, (bSum + half) / count)))
+            let avgR = lut.finishSample(sum: rSum, count: count)
+            let avgG = lut.finishSample(sum: gSum, count: count)
+            let avgB = lut.finishSample(sum: bSum, count: count)
             return lut.transform(r: avgR, g: avgG, b: avgB)
         }
 
-        let topN = max(0, layout.topCount)
-        let rightN = max(0, layout.rightCount)
-        let bottomN = max(0, layout.bottomCount)
-        let leftN = max(0, layout.leftCount)
+        let topN = max(0, min(4096, layout.topCount))
+        let rightN = max(0, min(4096, layout.rightCount))
+        let bottomN = max(0, min(4096, layout.bottomCount))
+        let leftN = max(0, min(4096, layout.leftCount))
         let total = topN + rightN + bottomN + leftN
         guard total > 0 else {
             out.removeAll(keepingCapacity: true)
@@ -581,21 +580,21 @@ public enum WLEDDDPProtocol {
                     let row = y * width * 3
                     for x in sx..<ex {
                         let idx = row + x * 3
-                        rSum += Int(ptr[idx])
-                        gSum += Int(ptr[idx + 1])
-                        bSum += Int(ptr[idx + 2])
+                        rSum += lut.sampleTable[Int(ptr[idx])]
+                        gSum += lut.sampleTable[Int(ptr[idx + 1])]
+                        bSum += lut.sampleTable[Int(ptr[idx + 2])]
                         count += 1
                     }
                 }
                 guard count > 0 else { return (0, 0, 0) }
-                let avgR = UInt8(max(0, min(255, (rSum + count / 2) / count)))
-                let avgG = UInt8(max(0, min(255, (gSum + count / 2) / count)))
-                let avgB = UInt8(max(0, min(255, (bSum + count / 2) / count)))
+                let avgR = lut.finishSample(sum: rSum, count: count)
+                let avgG = lut.finishSample(sum: gSum, count: count)
+                let avgB = lut.finishSample(sum: bSum, count: count)
                 return lut.transform(r: avgR, g: avgG, b: avgB)
             }
 
             func sampleTop(leftToRight: Bool) -> [(UInt8, UInt8, UInt8)] {
-                let n = max(0, layout.topCount)
+                let n = max(0, min(4096, layout.topCount))
                 guard n > 0 else { return [] }
                 return (0..<n).map { i in
                     let idx = leftToRight ? i : (n - 1 - i)
@@ -606,7 +605,7 @@ public enum WLEDDDPProtocol {
             }
 
             func sampleBottom(leftToRight: Bool) -> [(UInt8, UInt8, UInt8)] {
-                let n = max(0, layout.bottomCount)
+                let n = max(0, min(4096, layout.bottomCount))
                 guard n > 0 else { return [] }
                 return (0..<n).map { i in
                     let idx = leftToRight ? i : (n - 1 - i)
@@ -617,7 +616,7 @@ public enum WLEDDDPProtocol {
             }
 
             func sampleLeft(topToBottom: Bool) -> [(UInt8, UInt8, UInt8)] {
-                let n = max(0, layout.leftCount)
+                let n = max(0, min(4096, layout.leftCount))
                 guard n > 0 else { return [] }
                 return (0..<n).map { i in
                     let idx = topToBottom ? i : (n - 1 - i)
@@ -628,7 +627,7 @@ public enum WLEDDDPProtocol {
             }
 
             func sampleRight(topToBottom: Bool) -> [(UInt8, UInt8, UInt8)] {
-                let n = max(0, layout.rightCount)
+                let n = max(0, min(4096, layout.rightCount))
                 guard n > 0 else { return [] }
                 return (0..<n).map { i in
                     let idx = topToBottom ? i : (n - 1 - i)
@@ -727,6 +726,9 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var lut = ColorLUT(calibration: ColorCalibrationConfig())
 
     private var outputTimer: DispatchSourceTimer?
+    private var latestRGB: [UInt8] = []
+    private var reconnectWork: DispatchWorkItem?
+    private var reconnectDelay: TimeInterval = 1
     private var sequence: UInt8 = 1
     private var isRunning = false
     private var pausedForOverride = false
@@ -778,36 +780,48 @@ public final class WLEDDirectClient: @unchecked Sendable {
             }
             self.smoothingEngine.reset()
 
-            self.stopTimer()
-            self.connection?.cancel()
-
-            guard let port = NWEndpoint.Port(rawValue: server.ddpPort) else {
-                self.onStatusChanged?(.failed("DDP 端口无效"))
-                return
-            }
-
-            let conn = NWConnection(host: NWEndpoint.Host(server.host), port: port, using: .udp)
-            self.connection = conn
-            self.onStatusChanged?(.connecting)
-
-            conn.stateUpdateHandler = { [weak self, weak conn] state in
-                guard let self, let conn, conn === self.connection else { return }
-                switch state {
-                case .ready:
-                    self.onStatusChanged?(.connected(detail: "UDP \(server.host):\(server.ddpPort)"))
-                    if self.smoothingConfig.enabled {
-                        self.startTimer()
-                    }
-                case .failed(let error):
-                    self.onStatusChanged?(.failed(error.localizedDescription))
-                case .waiting(let error):
-                    self.onStatusChanged?(.failed(error.localizedDescription))
-                default:
-                    break
-                }
-            }
-            conn.start(queue: self.queue)
+            self.latestRGB.removeAll()
+            self.reconnectDelay = 1
+            self.connectUDP()
         }
+    }
+
+    private func connectUDP() {
+        guard isRunning, let server = serverConfig, let port = NWEndpoint.Port(rawValue: server.ddpPort) else { return }
+        reconnectWork?.cancel()
+        stopTimer()
+        connection?.cancel()
+        frameGate.reset()
+        let conn = NWConnection(host: NWEndpoint.Host(server.host), port: port, using: .udp)
+        connection = conn
+        onStatusChanged?(.connecting)
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, conn === self.connection else { return }
+            switch state {
+            case .ready:
+                self.reconnectDelay = 1
+                self.onStatusChanged?(.connected(detail: "UDP 本地就绪 \(server.host):\(server.ddpPort)"))
+                self.startTimer()
+            case .failed(let error), .waiting(let error):
+                self.recoverUDP(reason: error.localizedDescription)
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func recoverUDP(reason: String) {
+        guard isRunning, connection != nil else { return }
+        connection?.cancel()
+        connection = nil
+        stopTimer()
+        onStatusChanged?(.failed(reason))
+        reconnectWork?.cancel()
+        let delay = reconnectDelay
+        reconnectDelay = min(15, reconnectDelay * 2)
+        let work = DispatchWorkItem { [weak self] in self?.connectUDP() }
+        reconnectWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     public func updateLiveParameters(
@@ -817,6 +831,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            let layoutChanged = self.serverConfig?.layout != layout
             self.serverConfig?.layout = layout
             let calibrationChanged = (calibration != self.calibration)
             if calibrationChanged {
@@ -831,16 +846,18 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 self.snapshotSmoothingEnabled = smoothing.enabled
             }
             self.frameGate.reset()
+            if layoutChanged || calibrationChanged {
+                self.latestRGB.removeAll()
+                self.smoothingEngine.reset()
+            }
 
             let freqChanged = abs(self.smoothingConfig.updateFrequencyHz - smoothing.updateFrequencyHz) > 0.5
             let enabledChanged = self.smoothingConfig.enabled != smoothing.enabled
             self.smoothingConfig = smoothing
+            if enabledChanged { self.smoothingEngine.reset() }
 
             if self.isRunning, self.connection?.state == .ready, (freqChanged || enabledChanged) {
-                self.stopTimer()
-                if smoothing.enabled {
-                    self.startTimer()
-                }
+                self.startTimer()
             }
         }
     }
@@ -850,9 +867,9 @@ public final class WLEDDirectClient: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.pausedForOverride = paused
-            if !paused {
-                self.frameGate.reset()
-            }
+            self.frameGate.reset()
+            self.latestRGB.removeAll()
+            self.smoothingEngine.reset()
             self.paramLock.withLock {
                 self.snapshotActive = self.isRunning && !paused
                 if paused {
@@ -981,22 +998,35 @@ public final class WLEDDirectClient: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.isRunning = false
-            self.pausedForOverride = false
-            self.frameGate.reset()
-            self.paramLock.withLock {
-                self.snapshotActive = false
-                self.hasPendingRGB = false
-                self.drainScheduled = false
+        queue.async { self.stopInternal() }
+    }
+
+    public func stopAndWait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.stopInternal()
+                continuation.resume()
             }
-            self.stopTimer()
-            self.connection?.cancel()
-            self.connection = nil
-            self.smoothingEngine.reset()
-            self.onStatusChanged?(.disconnected)
         }
+    }
+
+    private func stopInternal() {
+        isRunning = false
+        pausedForOverride = false
+        frameGate.reset()
+        latestRGB.removeAll()
+        paramLock.withLock {
+            snapshotActive = false
+            hasPendingRGB = false
+            drainScheduled = false
+        }
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        stopTimer()
+        connection?.cancel()
+        connection = nil
+        smoothingEngine.reset()
+        onStatusChanged?(.disconnected)
     }
 
     /// 直接对已锁定的 `32BGRA` 像素内存做零拷贝采样（免重复 Lock/Unlock 与堆分配）。
@@ -1056,7 +1086,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 0, srcH > 0 else { return }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         submitLockedBGRABuffer(
@@ -1078,6 +1108,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         }
         guard gotFrame, isRunning, !pausedForOverride, !consumeRGBScratch.isEmpty else { return }
 
+        latestRGB = consumeRGBScratch
         if smoothingConfig.enabled {
             smoothingEngine.setTarget(consumeRGBScratch)
         } else {
@@ -1086,35 +1117,34 @@ public final class WLEDDirectClient: @unchecked Sendable {
     }
 
     public func submitFrame(rgbData: Data, width: Int, height: Int) {
-        queue.async { [weak self] in
-            guard let self, self.isRunning, !self.pausedForOverride, let cfg = self.serverConfig else {
-                return
-            }
-            let sampled = WLEDDDPProtocol.sampleEdgeLEDs(
-                rgbData: rgbData,
-                width: width,
-                height: height,
-                layout: cfg.layout,
-                lut: self.lut
-            )
-            guard !sampled.isEmpty else { return }
-
-            if self.smoothingConfig.enabled {
-                self.smoothingEngine.setTarget(sampled)
-            } else {
-                self.sendRGB(sampled, force: false)
-            }
+        // 混合输出同样先采样再投递最新小尺寸 LED 帧，避免完整 RGB 图像在网络队列里积压。
+        let (active, layout, lut) = paramLock.withLock { (snapshotActive, snapshotLayout, snapshotLUT) }
+        guard active else { return }
+        let sampled = WLEDDDPProtocol.sampleEdgeLEDs(rgbData: rgbData, width: width, height: height, layout: layout, lut: lut)
+        guard !sampled.isEmpty else { return }
+        let shouldDispatch = paramLock.withLock { () -> Bool in
+            guard snapshotActive else { return false }
+            pendingRGB = sampled
+            hasPendingRGB = true
+            guard !drainScheduled else { return false }
+            drainScheduled = true
+            return true
         }
+        if shouldDispatch { queue.async { [weak self] in self?.drainPendingFrame() } }
     }
 
     private func startTimer() {
         stopTimer()
-        let hz = max(15.0, min(90.0, smoothingConfig.updateFrequencyHz))
+        let hz = smoothingConfig.enabled ? max(15.0, min(90.0, smoothingConfig.updateFrequencyHz)) : 2.0
         let interval = DispatchTimeInterval.microseconds(Int((1_000_000.0 / hz).rounded()))
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.pausedForOverride else { return }
+            if !self.smoothingConfig.enabled {
+                self.sendRGB(self.latestRGB, force: false)
+                return
+            }
             let (hasData, didChange) = self.smoothingEngine.step(
                 now: ProcessInfo.processInfo.systemUptime,
                 config: self.smoothingConfig,
@@ -1161,10 +1191,10 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 isLast: true,
                 into: &packetScratch
             )
-            conn.send(content: packetScratch, completion: .contentProcessed { [weak self] error in
-                if error == nil {
-                    self?.onFrameSent?()
-                }
+            conn.send(content: packetScratch, completion: .contentProcessed { [weak self, weak conn] error in
+                guard let self, let conn, conn === self.connection else { return }
+                if let error { self.recoverUDP(reason: error.localizedDescription) }
+                else { self.onFrameSent?() }
             })
             return
         }
@@ -1172,11 +1202,12 @@ public final class WLEDDirectClient: @unchecked Sendable {
         let packets = WLEDDDPProtocol.buildPackets(rgbBytes: rgbBytes, sequence: seq)
         for (idx, packet) in packets.enumerated() {
             let isLast = idx == packets.count - 1
-            conn.send(content: packet, completion: .contentProcessed { [weak self] error in
-                if error == nil && isLast {
-                    self?.onFrameSent?()
-                }
+            conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
+                guard let self, let conn, conn === self.connection else { return }
+                if let error { self.recoverUDP(reason: error.localizedDescription) }
+                else if isLast { self.onFrameSent?() }
             })
         }
     }
 }
+

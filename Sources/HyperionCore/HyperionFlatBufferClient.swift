@@ -22,24 +22,37 @@ public enum ConnectionStatus: Equatable, Sendable {
     }
 }
 
-/// Hyperion.ng FlatBuffers TCP 客户端（默认端口 19400）。
-/// 特性：
-/// - 持久化 TCP 连接 + 自动 Register + 指数退避重连
-/// - 发送背压保护：如果上一帧尚未发完，直接丢弃旧帧，确保灯效始终低延迟
-/// - 解析服务器返回的 4 字节大端长度头 + FlatBuffer `Reply`
+/// 持久化 TCP：只有服务端确认 Register 后才发送图像；同一时刻最多等待一条回复。
+/// 采集线程邮箱始终只保留最新图像，静态桌面每秒保活，不积压完整图像。
 public final class HyperionFlatBufferClient: @unchecked Sendable {
+    private struct Frame {
+        let rgb: Data
+        let width: Int32
+        let height: Int32
+    }
+    private enum Request: Equatable { case register, image, clear }
+
     private let queue = DispatchQueue(label: "com.hyperionswift.flatbuf", qos: .userInteractive)
     private let builder = FlatBufferBuilder(initialSize: 128 * 1024)
+    private let mailboxLock = NSLock()
+    private var acceptingFrames = false
+    private var mailboxFrame: Frame?
+    private var drainScheduled = false
 
     private var connection: NWConnection?
     private var config: HyperionServerConfig?
     private var isRunning = false
-    private var isSendInFlight = false
-    private var pendingFrame: Data?
+    private var registered = false
+    private var awaiting: Request?
+    private var clearRequested = false
+    private var pendingFrame: Frame?
+    private var lastPacket: Data?
+    private var lastSendTime = -Double.infinity
     private var receiveBuffer = Data()
-    private var reconnectDelay: TimeInterval = 1.0
+    private var reconnectDelay: TimeInterval = 1
     private var reconnectWorkItem: DispatchWorkItem?
-    private var registeredPriority: Int32?
+    private var replyTimeout: DispatchWorkItem?
+    private var keepaliveTimer: DispatchSourceTimer?
 
     public var onStatusChanged: ((ConnectionStatus) -> Void)?
     public var onFrameSent: (() -> Void)?
@@ -48,145 +61,167 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
     public init() {}
 
     public func start(config: HyperionServerConfig) {
-        queue.async { [weak self] in
-            guard let self else { return }
+        queue.async {
+            self.stopInternal(clearPriority: false)
+            guard (100...199).contains(config.priority), config.flatBufferPort != 0 else {
+                self.onStatusChanged?(.failed("Hyperion 优先级必须在 100...199，且端口有效"))
+                return
+            }
             self.config = config
             self.isRunning = true
-            self.reconnectDelay = 1.0
+            self.reconnectDelay = 1
+            self.mailboxLock.withLock { self.acceptingFrames = true }
             self.connectInternal()
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.pump() }
+            self.keepaliveTimer = timer
+            timer.resume()
         }
     }
 
     public func stop(clearPriority: Bool = true) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.isRunning = false
-            self.reconnectWorkItem?.cancel()
-            self.reconnectWorkItem = nil
-            self.pendingFrame = nil
+        queue.async { self.stopInternal(clearPriority: clearPriority) }
+    }
 
-            if clearPriority, let conn = self.connection, let cfg = self.config, conn.state == .ready {
-                let clearPacket = HyperionFlatBufferCodec.encodeClear(priority: cfg.priority, builder: self.builder)
-                conn.send(content: clearPacket, completion: .contentProcessed { [weak conn] _ in
-                    conn?.cancel()
-                })
-            } else {
-                self.connection?.cancel()
+    public func stopAndWait(clearPriority: Bool = true) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.stopInternal(clearPriority: clearPriority)
+                continuation.resume()
             }
-            self.connection = nil
-            self.isSendInFlight = false
-            self.registeredPriority = nil
-            self.receiveBuffer.removeAll(keepingCapacity: false)
-            self.onStatusChanged?(.disconnected)
         }
+    }
+
+    private func stopInternal(clearPriority: Bool) {
+        isRunning = false
+        mailboxLock.withLock {
+            acceptingFrames = false
+            mailboxFrame = nil
+        }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        replyTimeout?.cancel()
+        replyTimeout = nil
+        keepaliveTimer?.cancel()
+        keepaliveTimer = nil
+        pendingFrame = nil
+        lastPacket = nil
+        clearRequested = false
+        awaiting = nil
+        let wasRegistered = registered
+        registered = false
+        receiveBuffer.removeAll()
+        if let conn = connection {
+            if clearPriority, wasRegistered, let cfg = config, conn.state == .ready {
+                let clear = HyperionFlatBufferCodec.encodeClear(priority: cfg.priority, builder: builder)
+                conn.send(content: clear, completion: .contentProcessed { _ in conn.cancel() })
+                queue.asyncAfter(deadline: .now() + 1) { conn.cancel() }
+            } else { conn.cancel() }
+        }
+        connection = nil
+        onStatusChanged?(.disconnected)
     }
 
     public func sendRawImage(rgbData: Data, width: Int, height: Int) {
-        queue.async { [weak self] in
-            guard let self, self.isRunning, let conn = self.connection, conn.state == .ready else {
-                return
-            }
-            let packet = HyperionFlatBufferCodec.encodeRawImage(
-                rgbData: rgbData,
-                width: Int32(width),
-                height: Int32(height),
-                duration: -1,
-                builder: self.builder
-            )
-            if self.isSendInFlight {
-                // 背压：保留最新帧，覆盖旧帧
-                if self.pendingFrame != nil {
-                    self.onFrameDropped?()
-                }
-                self.pendingFrame = packet
-                return
-            }
-            self.sendPacket(packet, over: conn, countAsVideoFrame: true)
+        guard (1...640).contains(width), (1...360).contains(height),
+              rgbData.count == width * height * 3 else { return }
+        let schedule = mailboxLock.withLock { () -> Bool in
+            guard acceptingFrames else { return false }
+            mailboxFrame = Frame(rgb: rgbData, width: Int32(width), height: Int32(height))
+            guard !drainScheduled else { return false }
+            drainScheduled = true
+            return true
+        }
+        if schedule {
+            queue.async { [weak self] in self?.drainMailbox() }
         }
     }
 
+    private func drainMailbox() {
+        let frame = mailboxLock.withLock { () -> Frame? in
+            defer { mailboxFrame = nil; drainScheduled = false }
+            return mailboxFrame
+        }
+        guard isRunning, let frame else { return }
+        if pendingFrame != nil { onFrameDropped?() }
+        pendingFrame = frame
+        pump()
+    }
+
+    /// Clear 会取消服务端注册。必须等待 Clear 回复并重新 Register 后才恢复发送。
     public func sendClear() {
         queue.async { [weak self] in
-            guard let self, let cfg = self.config, let conn = self.connection, conn.state == .ready else {
-                return
-            }
+            guard let self, self.isRunning else { return }
+            self.clearRequested = true
             self.pendingFrame = nil
-            let packet = HyperionFlatBufferCodec.encodeClear(priority: cfg.priority, builder: self.builder)
-            self.sendPacket(packet, over: conn, countAsVideoFrame: false)
+            self.lastPacket = nil
+            self.pump()
         }
     }
 
     private func connectInternal() {
-        guard isRunning, let cfg = config else { return }
+        guard isRunning, let cfg = config, let port = NWEndpoint.Port(rawValue: cfg.flatBufferPort) else { return }
         reconnectWorkItem?.cancel()
         connection?.cancel()
-        isSendInFlight = false
-        pendingFrame = nil
+        replyTimeout?.cancel()
+        awaiting = nil
+        registered = false
         receiveBuffer.removeAll(keepingCapacity: true)
-        registeredPriority = nil
-
-        guard let port = NWEndpoint.Port(rawValue: cfg.flatBufferPort) else {
-            onStatusChanged?(.failed("端口无效"))
-            return
-        }
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        tcpOptions.connectionTimeout = 5
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-
-        let conn = NWConnection(host: NWEndpoint.Host(cfg.host), port: port, using: params)
-        self.connection = conn
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.connectionTimeout = 5
+        let conn = NWConnection(host: NWEndpoint.Host(cfg.host), port: port, using: NWParameters(tls: nil, tcp: tcp))
+        connection = conn
         onStatusChanged?(.connecting)
-
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn, conn === self.connection else { return }
             switch state {
             case .ready:
-                self.reconnectDelay = 1.0
-                self.register(on: conn, config: cfg)
                 self.receiveLoop(on: conn)
-                self.onStatusChanged?(.connected(detail: "\(cfg.host):\(cfg.flatBufferPort)"))
-            case .failed(let error):
+                self.pump()
+            case .failed(let error), .waiting(let error):
                 self.handleDisconnect(reason: error.localizedDescription)
-            case .cancelled:
-                break
-            case .waiting(let error):
-                self.onStatusChanged?(.failed(error.localizedDescription))
-            default:
-                break
+            default: break
             }
         }
-
         conn.start(queue: queue)
     }
 
-    private func register(on conn: NWConnection, config: HyperionServerConfig) {
-        let packet = HyperionFlatBufferCodec.encodeRegister(
-            origin: config.origin,
-            priority: config.priority,
-            builder: builder
-        )
-        sendPacket(packet, over: conn, countAsVideoFrame: false)
+    private func pump() {
+        guard isRunning, awaiting == nil, let cfg = config, let conn = connection, conn.state == .ready else { return }
+        if !registered {
+            send(HyperionFlatBufferCodec.encodeRegister(origin: cfg.origin, priority: cfg.priority, builder: builder), request: .register, over: conn)
+            return
+        }
+        if clearRequested {
+            clearRequested = false
+            registered = false
+            send(HyperionFlatBufferCodec.encodeClear(priority: cfg.priority, builder: builder), request: .clear, over: conn)
+            return
+        }
+        if let frame = pendingFrame {
+            pendingFrame = nil
+            lastPacket = HyperionFlatBufferCodec.encodeRawImage(rgbData: frame.rgb, width: frame.width, height: frame.height, duration: 3000, builder: builder)
+            if let packet = lastPacket { send(packet, request: .image, over: conn) }
+        } else if let packet = lastPacket, ProcessInfo.processInfo.systemUptime - lastSendTime >= 1 {
+            send(packet, request: .image, over: conn)
+        }
     }
 
-    private func sendPacket(_ packet: Data, over conn: NWConnection, countAsVideoFrame: Bool) {
-        isSendInFlight = true
+    private func send(_ packet: Data, request: Request, over conn: NWConnection) {
+        awaiting = request
+        if request == .image { lastSendTime = ProcessInfo.processInfo.systemUptime }
         conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
-            guard let self, let conn, conn === self.connection else { return }
-            self.isSendInFlight = false
-            if let error {
-                self.handleDisconnect(reason: error.localizedDescription)
-                return
-            }
-            if countAsVideoFrame {
-                self.onFrameSent?()
-            }
-            if let next = self.pendingFrame {
-                self.pendingFrame = nil
-                self.sendPacket(next, over: conn, countAsVideoFrame: true)
-            }
+            guard let self, let conn, conn === self.connection, let error else { return }
+            self.handleDisconnect(reason: error.localizedDescription)
         })
+        let timeout = DispatchWorkItem { [weak self, weak conn] in
+            guard let self, let conn, conn === self.connection, self.awaiting != nil else { return }
+            self.handleDisconnect(reason: "Hyperion 回复超时")
+        }
+        replyTimeout = timeout
+        queue.asyncAfter(deadline: .now() + 3, execute: timeout)
     }
 
     private func receiveLoop(on conn: NWConnection) {
@@ -196,61 +231,59 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
                 self.receiveBuffer.append(data)
                 self.drainReplies()
             }
-            if isComplete {
-                self.handleDisconnect(reason: "服务端关闭连接")
-                return
-            }
-            if let error {
-                self.handleDisconnect(reason: error.localizedDescription)
-                return
-            }
-            self.receiveLoop(on: conn)
+            guard conn === self.connection else { return }
+            if let error { self.handleDisconnect(reason: error.localizedDescription) }
+            else if isComplete { self.handleDisconnect(reason: "服务端关闭连接") }
+            else { self.receiveLoop(on: conn) }
         }
     }
 
     private func drainReplies() {
         while receiveBuffer.count >= 4 {
-            let b0 = UInt32(receiveBuffer[receiveBuffer.startIndex])
-            let b1 = UInt32(receiveBuffer[receiveBuffer.startIndex + 1])
-            let b2 = UInt32(receiveBuffer[receiveBuffer.startIndex + 2])
-            let b3 = UInt32(receiveBuffer[receiveBuffer.startIndex + 3])
-            let len = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
-            guard len > 0, len <= 65536 else {
-                receiveBuffer.removeAll(keepingCapacity: true)
+            let i = receiveBuffer.startIndex
+            let length = (Int(receiveBuffer[i]) << 24) | (Int(receiveBuffer[i+1]) << 16) | (Int(receiveBuffer[i+2]) << 8) | Int(receiveBuffer[i+3])
+            guard (1...65536).contains(length) else { handleDisconnect(reason: "无效回复长度"); return }
+            guard receiveBuffer.count >= 4 + length else { return }
+            let data = receiveBuffer.subdata(in: (i+4)..<(i+4+length))
+            receiveBuffer.removeSubrange(i..<(i+4+length))
+            guard let reply = HyperionFlatBufferCodec.decodeReply(payload: data), reply.isSuccess,
+                  let cfg = config else { handleDisconnect(reason: "Hyperion 拒绝请求或回复无效"); return }
+            replyTimeout?.cancel()
+            replyTimeout = nil
+            let request = awaiting
+            awaiting = nil
+            if request == .register && reply.registered != cfg.priority {
+                handleDisconnect(reason: "Hyperion 未确认优先级注册")
                 return
             }
-            guard receiveBuffer.count >= 4 + len else {
-                return
-            }
-            let payload = receiveBuffer.subdata(in: (receiveBuffer.startIndex + 4)..<(receiveBuffer.startIndex + 4 + len))
-            receiveBuffer.removeSubrange(receiveBuffer.startIndex..<(receiveBuffer.startIndex + 4 + len))
-            if let reply = HyperionFlatBufferCodec.decodeReply(payload: payload) {
-                if !reply.isSuccess, let err = reply.error {
-                    onStatusChanged?(.failed(err))
-                } else if reply.registered >= 0 {
-                    registeredPriority = reply.registered
-                    if let cfg = config {
-                        onStatusChanged?(.connected(detail: "\(cfg.host):\(cfg.flatBufferPort) P\(reply.registered)"))
-                    }
+            if request == .clear || reply.registered != cfg.priority {
+                registered = false
+            } else {
+                registered = true
+                if request == .register {
+                    reconnectDelay = 1
+                    lastSendTime = -Double.infinity
+                    onStatusChanged?(.connected(detail: "\(cfg.host):\(cfg.flatBufferPort) P\(cfg.priority)"))
                 }
+                if request == .image { onFrameSent?() }
             }
+            pump()
         }
     }
 
     private func handleDisconnect(reason: String) {
         connection?.cancel()
         connection = nil
-        isSendInFlight = false
-        pendingFrame = nil
-        registeredPriority = nil
+        awaiting = nil
+        registered = false
+        replyTimeout?.cancel()
+        replyTimeout = nil
         onStatusChanged?(.failed(reason))
-
         guard isRunning else { return }
+        reconnectWorkItem?.cancel()
         let delay = reconnectDelay
-        reconnectDelay = min(reconnectDelay * 1.8, 15.0)
-        let item = DispatchWorkItem { [weak self] in
-            self?.connectInternal()
-        }
+        reconnectDelay = min(reconnectDelay * 1.8, 15)
+        let item = DispatchWorkItem { [weak self] in self?.connectInternal() }
         reconnectWorkItem = item
         queue.asyncAfter(deadline: .now() + delay, execute: item)
     }

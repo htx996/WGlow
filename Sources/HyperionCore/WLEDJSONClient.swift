@@ -10,6 +10,21 @@ public struct WLEDUDPSyncState: Equatable, Sendable {
     }
 }
 
+/// 原始接管状态；仅恢复 WGlow 改动的字段，不覆盖其他设备设置。
+public struct WLEDRealtimeState: Equatable, Sendable {
+    public let isOn: Bool
+    public let liveOverride: Int?
+    public let udpSync: WLEDUDPSyncState?
+    public let wasLive: Bool
+
+    public init(isOn: Bool, liveOverride: Int?, udpSync: WLEDUDPSyncState?, wasLive: Bool) {
+        self.isOn = isOn
+        self.liveOverride = liveOverride
+        self.udpSync = udpSync
+        self.wasLive = wasLive
+    }
+}
+
 public struct WLEDDeviceInfo: Equatable, Sendable {
     public let name: String
     public let version: String
@@ -61,12 +76,14 @@ public enum WLEDJSONError: LocalizedError {
     case invalidURL
     case httpError(Int)
     case decodingError(String)
+    case alreadyLive
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL: return "WLED HTTP 地址无效"
         case .httpError(let code): return "WLED HTTP 错误: \(code)"
         case .decodingError(let msg): return "WLED 响应解析失败: \(msg)"
+        case .alreadyLive: return "WLED 正由其他实时信号控制，未接管。"
         }
     }
 }
@@ -95,6 +112,40 @@ public final class WLEDJSONClient: @unchecked Sendable {
         return try Self.parseDeviceInfo(data: data)
     }
 
+    /// 只读取接管需要的字段，避免在缺失状态时猜测并覆盖灯带。
+    public func readRealtimeState(config: WLEDServerConfig) async throws -> WLEDRealtimeState {
+        guard let url = config.baseHTTPURL?.appendingPathComponent("json") else { throw WLEDJSONError.invalidURL }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw WLEDJSONError.httpError((response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        return try Self.parseRealtimeState(data: data)
+    }
+
+    static func parseRealtimeState(data: Data) throws -> WLEDRealtimeState {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let state = root["state"] as? [String: Any], let on = state["on"] as? Bool,
+              let info = root["info"] as? [String: Any], let live = info["live"] as? Bool else {
+            throw WLEDJSONError.decodingError("缺少设备电源或实时状态")
+        }
+        let udpn = state["udpn"] as? [String: Any]
+        let sync: WLEDUDPSyncState?
+        if let send = udpn?["send"] as? Bool, let recv = udpn?["recv"] as? Bool {
+            sync = WLEDUDPSyncState(send: send, recv: recv)
+        } else { sync = nil }
+        return WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue, udpSync: sync, wasLive: live)
+    }
+
+    public static func releaseLiveStreamPayload(original: WLEDRealtimeState) -> [String: Any] {
+        var payload: [String: Any] = ["live": false, "on": original.isOn, "lor": original.liveOverride ?? 0]
+        if let sync = original.udpSync { payload["udpn"] = ["send": sync.send, "recv": sync.recv] }
+        return payload
+    }
+
+    public func releaseLiveStream(original: WLEDRealtimeState, config: WLEDServerConfig) async throws {
+        try await setState(Self.releaseLiveStreamPayload(original: original), config: config)
+    }
+
     public func setState(_ payload: [String: Any], config: WLEDServerConfig) async throws {
         guard let url = config.baseHTTPURL?.appendingPathComponent("json/state") else {
             throw WLEDJSONError.invalidURL
@@ -104,10 +155,14 @@ public final class WLEDJSONClient: @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (_, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw WLEDJSONError.httpError(code)
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (object["success"] as? Bool == false || object["error"] != nil) {
+            throw WLEDJSONError.decodingError("设备拒绝状态修改")
         }
     }
 
@@ -207,3 +262,4 @@ public final class WLEDJSONClient: @unchecked Sendable {
         )
     }
 }
+

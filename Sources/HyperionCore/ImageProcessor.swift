@@ -131,6 +131,7 @@ public final class ImageProcessor: @unchecked Sendable {
     private let borderProcessor = BlackBorderProcessor()
     private var borderFrameCounter: Int = 0
     private var lastMeasuredBorder: DetectedBorder = .zero
+    private var lastActiveBorder: DetectedBorder = .zero
 
     public init() {}
 
@@ -138,6 +139,7 @@ public final class ImageProcessor: @unchecked Sendable {
         borderProcessor.reset()
         borderFrameCounter = 0
         lastMeasuredBorder = .zero
+        lastActiveBorder = .zero
     }
 
     /// 零拷贝黑边检测（直接读取 `CVPixelBuffer` `32BGRA`，不分配、不转 RGB、每 4 帧扫一次 + 隔像素抽样）。
@@ -156,15 +158,12 @@ public final class ImageProcessor: @unchecked Sendable {
         let shouldScan = (borderFrameCounter % 4 == 0)
         if !shouldScan {
             borderFrameCounter = (borderFrameCounter &+ 1)
-            return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
+            return lastActiveBorder
         }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return lastActiveBorder }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            borderFrameCounter = (borderFrameCounter &+ 1)
-            return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
-        }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return lastActiveBorder }
         let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
         return detectActiveBorder(baseAddress: base, width: width, height: height, bytesPerRow: rowBytes, config: config)
     }
@@ -196,8 +195,14 @@ public final class ImageProcessor: @unchecked Sendable {
                 bytesPerRow: bytesPerRow,
                 config: config.blackBorder
             )
+            // 仅把真实测量算作一次证据；每四帧扫描一次，换算时间窗以接近旧配置的帧数。
+            var measuredConfig = config.blackBorder
+            measuredConfig.consistentFrameCount = (max(1, measuredConfig.consistentFrameCount) - 1) / 4 + 1
+            measuredConfig.unknownFrameCount = (max(1, measuredConfig.unknownFrameCount) - 1) / 4 + 1
+            measuredConfig.maxInconsistentCount = max(0, measuredConfig.maxInconsistentCount) / 4
+            lastActiveBorder = borderProcessor.update(measured: lastMeasuredBorder, config: measuredConfig)
         }
-        return borderProcessor.update(measured: lastMeasuredBorder, config: config.blackBorder)
+        return lastActiveBorder
     }
 
     /// 针对 `32BGRA` 像素缓冲区的自动黑边检测（零分配，兼容暗场 unknown、字幕翼部对称与 `blurRemoveCnt` 内缩）。
@@ -364,7 +369,7 @@ public final class ImageProcessor: @unchecked Sendable {
         let srcHeight = CVPixelBufferGetHeight(pixelBuffer)
         guard srcWidth > 0, srcHeight > 0 else { return nil }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
@@ -533,3 +538,4 @@ public final class ImageProcessor: @unchecked Sendable {
         }
     }
 }
+
