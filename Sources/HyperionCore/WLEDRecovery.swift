@@ -17,8 +17,8 @@ enum WLEDRecoveryError: LocalizedError {
 /// Only persist the HTTP endpoint and fields required for recovery. The layout
 /// and capture preferences may change independently between launches.
 struct WLEDRecoveryRecord: Codable, Equatable, Sendable {
-    let host: String
-    let port: UInt16
+    var host: String
+    var port: UInt16
     let original: WLEDRealtimeState
     var usedEffect = false
 

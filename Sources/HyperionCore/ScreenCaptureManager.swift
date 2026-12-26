@@ -198,7 +198,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             streamConfig.sourceRect = CGRect(x: x, y: y, width: w, height: h)
         }
 
-        if config.dynamicRange == .hdrPQ {
+        if config.dynamicRange == .hdrPQ || (config.dynamicRange == .automatic && Self.supportsHDRCapture) {
             guard Self.supportsHDRCapture else { throw ScreenCaptureError.unsupportedHDR }
             if #available(macOS 15.0, *) {
                 guard CGColorSpace(name: CGColorSpace.displayP3_PQ) != nil else { throw ScreenCaptureError.unsupportedHDR }
@@ -222,6 +222,13 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
             try await newStream.startCapture()
         } catch {
+            try? newStream.removeStreamOutput(self, type: .screen)
+            if config.dynamicRange == .automatic && expectedPixelFormat != kCVPixelFormatType_32BGRA {
+                var fallback = config
+                fallback.dynamicRange = .sdr
+                try await start(config: fallback, snapshot: snapshot, resolvedID: resolvedID)
+                return
+            }
             throw ScreenCaptureError.streamStartFailed(error.localizedDescription)
         }
 
@@ -231,6 +238,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
     public func stop() async {
         guard let existing = stream else { return }
         stream = nil
+        try? existing.removeStreamOutput(self, type: .screen)
         do {
             try await existing.stopCapture()
         } catch {

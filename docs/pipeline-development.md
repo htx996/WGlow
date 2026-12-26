@@ -1,3 +1,5 @@
+> 以下是历史阶段记录。0.1.9 实现范围、使用说明和验证限制见 [版本说明](0.1.9.md)。
+
 # WGlow 灯光管线开发：稳定性与 HDR 实验阶段
 
 基准：WGlow `bebc58b`; 参考 [Hyperion.ng 15c47e2](https://github.com/hyperion-project/hyperion.ng/tree/15c47e2) 的设备生命周期、FlatBuffers 注册/保活、屏幕恢复和多种采样/平滑思路，以及 [HyperHDR 91d42fc](https://github.com/awawa-dev/HyperHDR/tree/91d42fc) 的线性光色彩管线。按现有 Swift 结构独立实现，不引入两个项目的 C++ 源码及依赖。

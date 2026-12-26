@@ -61,7 +61,37 @@ private func stats(_ numbers: [Double]) -> String {
 
 @main struct OutputMeasurement {
     static func main() async throws {
+        if CommandLine.arguments.contains("--accelerated") {
+            let engine = SmoothingEngine()
+            var smooth = SmoothingConfig(enabled: true, timeMs: 110, updateFrequencyHz: 50)
+            smooth.adaptive = true
+            let clock = LEDOutputClock(synchronized: true, delayMs: 20)
+            var target = [Double](repeating: 0, count: 480)
+            var out = [UInt8]()
+            var last: UInt64 = 0
+            let start = ProcessInfo.processInfo.systemUptime
+            for frame in 0..<(4*3600*25) {
+                let stamp = UInt64(frame)*40_000_000
+                let deadline = clock.deadline(stamp)
+                precondition(deadline > last && deadline-stamp < 32_000_000)
+                last = deadline
+                if frame % 1500 == 0 { engine.reset() }
+                let value = Double((frame*29)%256)
+                target.withUnsafeMutableBufferPointer { $0.update(repeating: value) }
+                engine.setFloatingTarget(target)
+                let t = Double(deadline)*1e-9
+                for tick in [t,t+0.02] {
+                    let result = engine.step(now: tick, config: smooth, into: &out)
+                    precondition(result.hasData && out.count == target.count)
+                }
+                if frame%1500 == 0 { precondition(out.first == UInt8(value)) }
+            }
+            print("4h virtual time, 360000 targets, 720000 smoothing ticks, 240 resets",
+                  ProcessInfo.processInfo.systemUptime-start, "wall seconds, peak MiB", usage().1)
+            return
+        }
         let screen = CommandLine.arguments.contains("--screen")
+        let seconds = max(1, min(86400, Int(ProcessInfo.processInfo.environment["WGLOW_SECONDS"] ?? "") ?? (screen ? 6 : 5)))
         let hdr = CommandLine.arguments.contains("--hdr")
         let dual = CommandLine.arguments.contains("--dual")
         let delay = CommandLine.arguments.contains("--delay") ? 20 : 0
@@ -114,15 +144,20 @@ private func stats(_ numbers: [Double]) -> String {
                 if let ptr = CVPixelBufferGetBaseAddress(buffer) { process(ptr,CVPixelBufferGetBytesPerRow(buffer)) }
             }
             try await stream.start(config: cfg)
-            try await Task.sleep(nanoseconds: 6_000_000_000)
+            try await Task.sleep(nanoseconds: UInt64(seconds)*1_000_000_000)
             await stream.stop()
         } else {
             var pixels = [UInt32](repeating: 0,count: 320*180)
-            for i in 0..<125 {
+            for frame in 0..<(25*seconds) {
+                let i = frame % 125
+                if frame > 0 && frame % 750 == 0 {
+                    print(String(format: "elapsed %ds peakRSS %.2fMiB", frame/25, usage().1))
+                    fflush(stdout)
+                }
                 let word = hdr ? UInt32((250+i*4)<<20 | (420<<10) | 300) : UInt32((i+55)<<16 | (31<<8) | 18)
                 pixels.withUnsafeMutableBufferPointer { $0.update(repeating: word) }
                 pixels.withUnsafeBytes { process($0.baseAddress!,1280) }
-                let due = start + UInt64(i+1)*40_000_000, now = DispatchTime.now().uptimeNanoseconds
+                let due = start + UInt64(frame+1)*40_000_000, now = DispatchTime.now().uptimeNanoseconds
                 if due > now { try await Task.sleep(nanoseconds: due-now) }
             }
         }
@@ -136,6 +171,7 @@ private func stats(_ numbers: [Double]) -> String {
         print("frames",frames.count,"packets",rx.map(\.count),"invalid",errors)
         for client in clients {
             if let v = client.measuredLatency() { print(String(format:"callback-to-send median/p95 ms %.3f/%.3f",v.median,v.p95)) }
+            print("delivery", client.deliveryCounters())
             await client.stopAndWait()
         }
         if !screen && rx.allSatisfy({ $0.count == frames.count }) {

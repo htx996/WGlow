@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 
 /// 预计算的 256 项 RGB 校色查找表（LUT）。
 /// 将 Gamma、白平衡增益、亮度与暗部阈值合并到一次数组查表中，运行时零 `pow()` 开销。
@@ -204,7 +205,16 @@ public final class SmoothingEngine: @unchecked Sendable {
         }
 
         // 时间常数 tau = timeMs / 1000.0；alpha = 1 - exp(-dt / tau)
-        let tau = max(0.01, config.timeMs / 1000.0)
+        var tau = max(0.01, config.timeMs / 1000.0)
+        if config.adaptive == true {
+            // RMS channel change separates broad cuts from a single
+            // flickering pixel. vDSP works directly on contiguous Double buffers.
+            var delta = 0.0
+            vDSP_distancesqD(current, 1, target, 1, &delta, vDSP_Length(target.count))
+            let rms = sqrt(delta / Double(target.count))
+            if rms >= 55 { tau = min(tau, 0.025) }
+            else if rms < 6 { tau = min(0.65, tau * 1.6) }
+        }
         let alpha = 1.0 - exp(-dt / tau)
         let isLinear = config.mode == .linear
         if linearStart.count != target.count { linearStart = current }
@@ -213,10 +223,15 @@ public final class SmoothingEngine: @unchecked Sendable {
         var maxRemaining = 0.0
 
         for i in 0..<target.count {
+            let dark = config.adaptive == true && target[i] < 14 && current[i] < 14
             let next = isLinear
                 ? linearStart[i] + (target[i] - linearStart[i]) * progress
-                : current[i] + (target[i] - current[i]) * alpha
+                : current[i] + (target[i] - current[i]) * (dark ? alpha * 0.6 : alpha)
             let diff = abs(target[i] - next)
+            if dark && target[i] > 0 && abs(target[i] - current[i]) < 0.7 {
+                // Hysteresis for low-level sensor/PQ noise. True black always settles.
+                continue
+            }
             if diff < 0.25 {
                 current[i] = target[i]
             } else {

@@ -151,6 +151,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
 /// - 内置带多帧防抖的 `BlackBorderProcessor`
 public final class ImageProcessor: @unchecked Sendable {
     private var bgraScratch: [UInt8] = []
+    var detectedHDR: Bool { hdrAdaptation.highRange }
     private var hdrAdaptation = HDRAdaptation()
     private(set) var hdrFloat: [SIMD3<Float>] = []
     private(set) var hdrBGRAScratch: [UInt8] = []
@@ -404,11 +405,11 @@ public final class ImageProcessor: @unchecked Sendable {
                                          now: ProcessInfo.processInfo.systemUptime) : 1
     }
 
-    func prepareHDR(base: UnsafeRawPointer, width: Int, height: Int, stride: Int, adaptive: Bool, keepFloat: Bool) -> Bool {
+    func prepareHDR(base: UnsafeRawPointer, width: Int, height: Int, stride: Int, adaptive: Bool, automatic: Bool = false, keepFloat: Bool) -> Bool {
         guard (1...640).contains(width), (1...360).contains(height), stride >= width*4 else { return false }
-        let gain = pqExposure(base: base, width: width, height: height, stride: stride, adaptive: adaptive)
+        let gain = pqExposure(base: base, width: width, height: height, stride: stride, adaptive: adaptive || automatic)
         return HDRToneMapper.convert(baseAddress: base, width: width, height: height, bytesPerRow: stride,
-                                     exposure: gain, keepFloat: keepFloat, into: &hdrBGRAScratch, rgb: &hdrFloat)
+                                     exposure: gain, keepFloat: keepFloat, sdrBlend: automatic ? hdrAdaptation.sdrBlend : 0, into: &hdrBGRAScratch, rgb: &hdrFloat)
     }
 
     public func process(pixelBuffer: CVPixelBuffer, config: CaptureConfig) -> ProcessedFrame? {
@@ -427,7 +428,7 @@ public final class ImageProcessor: @unchecked Sendable {
 
         if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked {
             guard prepareHDR(base: baseAddress, width: srcWidth, height: srcHeight, stride: bytesPerRow,
-                             adaptive: config.adaptiveHDR == true, keepFloat: false) else { return nil }
+                             adaptive: config.adaptiveHDR == true, automatic: config.dynamicRange == .automatic, keepFloat: false) else { return nil }
             // Read a local immutable snapshot, allowing processBGRA to mutate its other scratch buffers.
             let mapped = hdrBGRAScratch
             return mapped.withUnsafeBytes { raw in

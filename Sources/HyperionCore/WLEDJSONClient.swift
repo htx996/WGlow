@@ -29,6 +29,9 @@ public struct WLEDRealtimeState: Equatable, Sendable, Codable {
     public let liveSourceIP: String?
     public let deviceID: String?
     public var segments: [WLEDSegment]?
+    public var uptime: Int?
+    public var brightness: Int?
+    public var preset: Int?
     public var rgbw: Bool?
 
     public init(isOn: Bool, liveOverride: Int?, udpSync: WLEDUDPSyncState?, wasLive: Bool,
@@ -55,10 +58,10 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
     public let name: String
     public let version: String
     public let ledCount: Int
-    public let isOn: Bool
-    public let brightness: Int // 0..255
+    public var isOn: Bool
+    public var brightness: Int // 0..255
     public var currentEffectID: Int
-    public let isLiveActive: Bool
+    public var isLiveActive: Bool
     public let liveSource: String?
     public let udpSync: WLEDUDPSyncState?
     public let effects: [WLEDEffectItem]
@@ -108,6 +111,7 @@ public enum WLEDJSONError: LocalizedError {
     case realtimeStillActive
     case ddpNotConfirmed
     case differentRealtimeSource
+    case externalOff
 
     public var errorDescription: String? {
         switch self {
@@ -117,6 +121,7 @@ public enum WLEDJSONError: LocalizedError {
         case .alreadyLive: return "WLED 已处于实时模式，可能是上次同步残留。"
         case .realtimeStillActive: return "WLED 实时模式再次激活，请先停止其他实时信号源。"
         case .ddpNotConfirmed: return "未确认 WLED 已进入 DDP 实时模式，未发送开灯命令。请检查接收设置与网络。"
+        case .externalOff: return "启动过程中设备被关闭，已让出控制。"
         case .differentRealtimeSource: return "WLED 正在接收其他实时信号，未发送开灯命令。"
         }
     }
@@ -133,6 +138,8 @@ public final class WLEDJSONClient: @unchecked Sendable {
         cfg.timeoutIntervalForResource = timeout * 2
         self.session = URLSession(configuration: cfg)
     }
+
+    deinit { session.invalidateAndCancel() }
 
     public func fetchDeviceInfo(config: WLEDServerConfig) async throws -> WLEDDeviceInfo {
         guard let url = config.baseHTTPURL?.appendingPathComponent("json") else {
@@ -155,10 +162,15 @@ public final class WLEDJSONClient: @unchecked Sendable {
         guard let url = config.baseHTTPURL?.appendingPathComponent(compact ? "json/si" : "json") else { throw WLEDJSONError.invalidURL }
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         let (data, response) = try await session.data(for: request)
+        if compact, (response as? HTTPURLResponse)?.statusCode == 404 {
+            return try await readRealtimeState(config: config)
+        }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw WLEDJSONError.httpError((response as? HTTPURLResponse)?.statusCode ?? -1)
         }
-        return try Self.parseRealtimeState(data: data)
+        let result = try Self.parseRealtimeState(data: data)
+        if let expected = config.deviceID, result.deviceID != expected { throw WLEDRecoveryError.identity }
+        return result
     }
 
     static func parseRealtimeState(data: Data) throws -> WLEDRealtimeState {
@@ -177,6 +189,9 @@ public final class WLEDJSONClient: @unchecked Sendable {
                                  liveSourceIP: info["lip"] as? String, deviceID: info["mac"] as? String)
         let leds = info["leds"] as? [String: Any]
         result.segments = WLEDSegment.parse(state["seg"] as? [[String: Any]] ?? [])
+        result.uptime = info["uptime"] as? Int
+        result.brightness = state["bri"] as? Int
+        result.preset = state["ps"] as? Int
         result.rgbw = supportsWhite(leds)
         return result
     }
@@ -275,7 +290,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
     public func triggerEffect(effectID: Int, config: WLEDServerConfig, override: Bool = true) async throws {
         var payload: [String: Any] = [
             "on": true,
-            "seg": [["id": config.segmentID ?? 0, "fx": effectID]]
+            "seg": config.targetSegments.map { ["id": $0, "fx": effectID] }
         ]
         if override { payload["lor"] = 2 }
         try await setState(payload, config: config)
@@ -283,10 +298,10 @@ public final class WLEDJSONClient: @unchecked Sendable {
 
     public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig, override: Bool = true) async throws {
         let w = Int((Double(min(r,g,b)) * (config.whiteMix ?? 1)).rounded())
-        let values = config.rgbw == true ? [r-w,g-w,b-w,w] : [r,g,b]
+        let values = config.rgbw == true ? [r-w,g-w,b-w,min(255,Int((Double(w)*(config.whiteGain ?? 1)).rounded()))] : [r,g,b]
         var payload: [String: Any] = [
             "on": true,
-            "seg": [["id": config.segmentID ?? 0, "fx": 0, "col": [values]]]
+            "seg": config.targetSegments.map { ["id": $0, "fx": 0, "col": [values]] as [String: Any] }
         ]
         if override { payload["lor"] = 2 }
         try await setState(payload, config: config)
@@ -313,6 +328,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
     @MainActor
     static func confirmDDPAndEnablePower(
         attempts: Int = 16,
+        allowPowerOn: Bool = true,
         sentFrame: () -> DDPFirstFrameEvidence?,
         read: () async throws -> WLEDRealtimeState,
         powerOn: () async throws -> Void,
@@ -337,7 +353,10 @@ public final class WLEDJSONClient: @unchecked Sendable {
                         }
                         if (state.liveOverride ?? 0) == 0 {
                             try checkCurrent()
-                            if !state.isOn { try await powerOn() }
+                            if !state.isOn {
+                                guard allowPowerOn else { throw WLEDJSONError.externalOff }
+                                try await powerOn()
+                            }
                             try checkCurrent()
                             return
                         }
@@ -352,10 +371,12 @@ public final class WLEDJSONClient: @unchecked Sendable {
     @MainActor
     func confirmDDPAndEnablePower(
         config: WLEDServerConfig,
+        allowPowerOn: Bool = true,
         sentFrame: () -> DDPFirstFrameEvidence?,
         checkCurrent: () throws -> Void
     ) async throws {
         try await Self.confirmDDPAndEnablePower(
+            allowPowerOn: allowPowerOn,
             sentFrame: sentFrame,
             read: { try await self.readRealtimeState(config: config) },
             powerOn: { try await self.setState(Self.confirmedDDPPowerPayload(), config: config) },

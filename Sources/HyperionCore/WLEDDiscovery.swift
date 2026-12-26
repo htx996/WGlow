@@ -227,6 +227,12 @@ public enum WLEDDiscoveryService {
         }
     }
 
+    static func rediscover(_ mac: String) async -> WLEDDiscoveredDevice? {
+        let collector = DiscoveryDeduplicator(onFound: { _ in })
+        await browseBonjour(collector: collector, duration: 2.5)
+        return await collector.match(mac)
+    }
+
     private static func browseBonjour(collector: DiscoveryDeduplicator, duration: TimeInterval) async {
         let queue = DispatchQueue(label: "com.hyperionswift.wled.bonjour")
         let browser = NWBrowser(for: .bonjour(type: "_wled._tcp", domain: nil), using: .tcp)
@@ -294,6 +300,10 @@ private actor DiscoveryDeduplicator {
 
     init(onFound: @escaping @Sendable (WLEDDiscoveredDevice) -> Void) {
         self.onFound = onFound
+    }
+
+    func match(_ mac: String) -> WLEDDiscoveredDevice? {
+        devicesByHost.values.first { $0.mac?.lowercased().filter { $0.isHexDigit } == mac }
     }
 
     func record(_ device: WLEDDiscoveredDevice) {

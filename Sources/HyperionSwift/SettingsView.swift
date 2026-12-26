@@ -382,6 +382,12 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("故障排查") {
+                Button("导出脱敏诊断…") { controller.exportDiagnostics() }
+                Text("包含本次运行的连接、重试、信号源事件和性能数据。不会导出画面、设备名称或网络地址。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             HStack {
                 Button("测试并读取设备信息") {
                     let id = controller.config.instances[index].id
@@ -736,7 +742,7 @@ struct SettingsView: View {
                 let cube = try await Task.detached(priority: .userInitiated) {
                     let handle = try FileHandle(forReadingFrom: url)
                     defer { try? handle.close() }
-                    let bytes = try handle.read(upToCount: 4_194_305) ?? Data()
+                    let bytes = try handle.read(upToCount: 16_777_217) ?? Data()
                     return try CubeLUT(name: url.lastPathComponent, data: bytes)
                 }.value
                 if let i = controller.config.instances.firstIndex(where: { $0.id == id }) {
@@ -749,7 +755,8 @@ struct SettingsView: View {
     private func precisionSection(index: Int) -> some View {
         let color = controller.config.instances[index].calibration
         let required = color.cube != nil || controller.config.instances[index].wled.rgbw == true
-            || controller.config.instances[index].capture.dynamicRange == .hdrPQ
+            || controller.config.instances[index].wled.segments?.isEmpty == false
+            || (controller.config.instances[index].capture.dynamicRange ?? .sdr) != .sdr
         return Section("浮点校色与 3D LUT") {
             Toggle("浮点采样与平滑", isOn: Binding(
                 get: { required || color.highPrecision == true },
@@ -767,7 +774,7 @@ struct SettingsView: View {
                 Button("导入 .cube…") { importCube(for: controller.config.instances[index].id) }
             }
             if let cubeError = controller.cubeImportError { Text(cubeError).font(.caption).foregroundStyle(.red) }
-            Text("支持 2–33 阶 RGB 三维查找表，应用于每颗灯珠的取色结果。HDR、RGBW 或加载 LUT 时自动使用浮点处理。")
+            Text("支持 2–65 阶（最大 16 MiB） RGB 三维查找表，应用于每颗灯珠的取色结果。HDR、RGBW 或加载 LUT 时自动使用浮点处理。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -819,6 +826,10 @@ struct SettingsView: View {
                             Text(mode.displayName).tag(mode)
                         }
                     }
+                    Toggle("自适应过渡与暗部降噪", isOn: Binding(
+                        get: { controller.config.instances[index].smoothing.adaptive == true },
+                        set: { controller.config.instances[index].smoothing.adaptive = $0 }
+                    ))
                     sliderRow("过渡时间(ms)", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f")
                     sliderRow("输出频率(Hz)", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f")
                 }
@@ -889,6 +900,7 @@ struct SettingsView: View {
                     set: { controller.config.instances[index].capture.dynamicRange = $0 }
                 )) {
                     Text(CaptureDynamicRangeMode.sdr.displayName).tag(CaptureDynamicRangeMode.sdr)
+                    Text(CaptureDynamicRangeMode.automatic.displayName).tag(CaptureDynamicRangeMode.automatic)
                     if ScreenCaptureManager.supportsHDRCapture || controller.config.instances[index].capture.dynamicRange == .hdrPQ {
                         Text(CaptureDynamicRangeMode.hdrPQ.displayName).tag(CaptureDynamicRangeMode.hdrPQ)
                     }
@@ -899,7 +911,7 @@ struct SettingsView: View {
                         set: { controller.config.instances[index].capture.adaptiveHDR = $0 }
                     ))
                 }
-                Text("HDR 需要 Apple Silicon 和 macOS 15 或更高版本。自适应模式根据画面高光调整曝光。修改后重启采集。")
+                Text("自动模式依据画面高光切换映射曲线。HDR 需要 Apple Silicon 和 macOS 15 或更高版本，自动模式在不支持时使用 SDR。修改后重启采集。")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
             }
@@ -993,16 +1005,20 @@ struct SettingsView: View {
             if let median = st.latencyMedianMs, let p95 = st.latencyP95Ms {
                 LabeledContent("采集回调到本机发送完成", value: String(format: "中位 %.1f ms · P95 %.1f ms", median, p95))
             }
-            Picker("屏幕输出与特效分段", selection: $controller.config.instances[index].wled.segmentID) {
-                Text("整条灯带（特效使用分段 0）").tag(nil as Int?)
-                ForEach(segments) { seg in
-                    Text("分段 \(seg.id) · \(seg.start)–\(seg.stop-1) · \(seg.length) 颗").tag(Optional(seg.id))
-                }
-                if let id = inst.wled.segmentID, !segments.contains(where: { $0.id == id }) {
-                    Text("分段 \(id) · 等待设备确认").tag(Optional(id))
+            if let profiles = inst.wled.segments, !profiles.isEmpty {
+                LabeledContent("多分段输出", value: profiles.map { "#\($0.id)" }.joined(separator: "、"))
+            } else {
+                Picker("屏幕输出与特效分段", selection: $controller.config.instances[index].wled.segmentID) {
+                    Text("整条灯带（特效使用分段 0）").tag(nil as Int?)
+                    ForEach(segments) { seg in
+                        Text("分段 \(seg.id) · \(seg.start)–\(seg.stop-1) · \(seg.length) 颗").tag(Optional(seg.id))
+                    }
+                    if let id = inst.wled.segmentID, !segments.contains(where: { $0.id == id }) {
+                        Text("分段 \(id) · 等待设备确认").tag(Optional(id))
+                    }
                 }
             }
-            if let id = inst.wled.segmentID, let segment = segments.first(where: { $0.id == id }) {
+            if inst.wled.segments?.isEmpty != false, let id = inst.wled.segmentID, let segment = segments.first(where: { $0.id == id }) {
                 Text("分段按物理地址输出。布局需对应 \(segment.length) 颗，当前为 \(inst.wled.layout.outputLEDCount) 颗。电源和硬件亮度仍作用于整台设备。")
                     .font(.caption).foregroundStyle(segment.length == inst.wled.layout.outputLEDCount ? Color.secondary : Color.orange)
             }
@@ -1012,6 +1028,10 @@ struct SettingsView: View {
             ))
             if inst.wled.rgbw == true {
                 if st.wledInfo?.rgbw == false { Text("当前设备未报告 RGBW 支持。").foregroundStyle(.orange) }
+                sliderRow("白通道增益", value: Binding(
+                    get: { inst.wled.whiteGain ?? 1 },
+                    set: { controller.config.instances[index].wled.whiteGain = $0 }
+                ), range: 0...2, format: "%.2f")
                 sliderRow("提取白色", value: Binding(
                     get: { inst.wled.whiteMix ?? 1 },
                     set: { controller.config.instances[index].wled.whiteMix = $0 }
@@ -1073,6 +1093,7 @@ struct SettingsView: View {
 
             if inst.backendKind == .wled {
                 outputSection(index: index)
+                OutputOptions(controller: controller, id: inst.id)
                 if let info = st.wledInfo {
                     Section("WLED 硬件控制") {
                         HStack {

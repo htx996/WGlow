@@ -230,6 +230,7 @@ public enum SmoothingMode: String, Codable, CaseIterable, Identifiable, Sendable
 }
 
 public struct SmoothingConfig: Codable, Equatable, Sendable {
+    public var adaptive: Bool?
     public var mode: SmoothingMode?
     public var enabled: Bool
     /// 过渡时间常数（毫秒，20 - 600，越大越柔顺）
@@ -323,9 +324,9 @@ public struct BlackBorderConfig: Codable, Equatable, Sendable {
 }
 
 public enum CaptureDynamicRangeMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case sdr, hdrPQ
+    case sdr, hdrPQ, automatic
     public var id: String { rawValue }
-    public var displayName: String { self == .hdrPQ ? "HDR 10-bit PQ → SDR（实验）" : "SDR（兼容模式）" }
+    public var displayName: String { self == .automatic ? "自动识别 SDR / HDR 高光" : (self == .hdrPQ ? "HDR 10-bit PQ → SDR" : "SDR（兼容模式）") }
 }
 
 public struct CaptureConfig: Codable, Equatable, Sendable {
@@ -405,7 +406,17 @@ public struct HyperionServerConfig: Codable, Equatable, Sendable {
 }
 
 public struct WLEDServerConfig: Codable, Equatable, Sendable {
-    public var host: String
+    public var host: String {
+        didSet { if oldValue != host { deviceID = nil } }
+    }
+    public var deviceID: String?
+    public var policy: SourcePolicy?
+    public var segments: [SegmentProfile]?
+    public var whiteGain: Double?
+    public var targetSegments: [Int] {
+        if let segments, !segments.isEmpty { return segments.map(\.id) }
+        return [segmentID ?? 0]
+    }
     public var ddpPort: UInt16
     public var httpPort: UInt16
     public var layout: WLEDLayoutConfig
@@ -517,8 +528,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     private static let storageKey = "com.hyperionswift.config.v3"
 
+    private static var largeProfile: URL {
+        URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "WGlow").appending(path: "large-profile.json")
+    }
+
     public static func load() -> AppConfig {
-        guard let data = UserDefaults.standard.data(forKey: storageKey) else { return AppConfig(autoStartCaptureOnLaunch: false) }
+        let saved = UserDefaults.standard.data(forKey: storageKey)
+        guard let data = (saved == Data() ? try? Data(contentsOf: largeProfile) : saved) else { return AppConfig(autoStartCaptureOnLaunch: false) }
         guard let decoded = try? JSONDecoder().decode(AppConfig.self, from: data),
               (try? decoded.validate()) != nil else {
             // 不允许异常的持久化配置自动接管默认 IP。
@@ -535,7 +551,18 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public func save() {
         if (try? validate()) != nil, let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+            if data.count >= 1_000_000 {
+                // Keep large 3D LUTs out of the preferences daemon. Publish
+                // the marker only after a complete, atomic file replacement.
+                do {
+                    try FileManager.default.createDirectory(at: Self.largeProfile.deletingLastPathComponent(),
+                        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    try data.write(to: Self.largeProfile, options: .atomic)
+                    UserDefaults.standard.set(Data(), forKey: Self.storageKey)
+                } catch { NSLog("WGlow: could not persist large color profile") }
+            } else {
+                UserDefaults.standard.set(data, forKey: Self.storageKey)
+            }
         }
     }
 
@@ -592,7 +619,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
             let key: String
             switch inst.backendKind {
             case .wled:
-                guard inRange(inst.wled.whiteMix ?? 1, 0...1), (0...500).contains(inst.wled.delayMs ?? 0),
+                guard inst.wled.policy?.valid != false, inRange(inst.wled.whiteGain ?? 1, 0...2),
+                      SegmentProfile.valid(inst.wled.segments ?? []),
+                      inRange(inst.wled.whiteMix ?? 1, 0...1), (0...500).contains(inst.wled.delayMs ?? 0),
                       (0...255).contains(inst.wled.segmentID ?? 0) else { throw fail("白色通道、分段或延迟参数无效") }
                 host = inst.wled.host
                 guard inst.wled.httpPort > 0, inst.wled.ddpPort > 0, layout.totalLEDs > 0 else { throw fail("WLED 端口或灯珠数量无效") }

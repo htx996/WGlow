@@ -12,11 +12,11 @@ public struct CubeLUT: Codable, Equatable, Sendable {
 
     public enum Failure: LocalizedError {
         case invalid
-        public var errorDescription: String? { "需要完整的 2–33 阶三维 .cube 文件，大小限 4 MB。" }
+        public var errorDescription: String? { "需要完整的 2–65 阶三维 .cube 文件，大小限 16 MB。" }
     }
 
     public init(name: String, data: Data) throws {
-        guard data.count <= 4_194_304, let text = String(data: data, encoding: .utf8) else { throw Failure.invalid }
+        guard data.count <= 16_777_216, let text = String(data: data, encoding: .utf8) else { throw Failure.invalid }
         var n = 0, values = [SIMD3<Float>]()
         var low = SIMD3<Float>.zero, high = SIMD3<Float>(repeating: 1)
         for line in text.split(whereSeparator: \.isNewline) {
@@ -24,7 +24,7 @@ public struct CubeLUT: Codable, Equatable, Sendable {
             guard let first = tokens.first, first != "TITLE" else { continue }
             if first == "LUT_3D_SIZE" {
                 guard n == 0, tokens.count == 2, let dimension = Int(tokens[1]),
-                      (2...33).contains(dimension) else { throw Failure.invalid }
+                      (2...65).contains(dimension) else { throw Failure.invalid }
                 n = dimension
                 values.reserveCapacity(n*n*n)
                 continue
@@ -101,7 +101,8 @@ struct LEDPrecisionSampler {
 
     mutating func sample(base: UnsafeRawPointer, width: Int, height: Int, stride: Int,
                          hdr: [SIMD3<Float>]?, pqExposure: Double? = nil, border: DetectedBorder, layout: WLEDLayoutConfig,
-                         calibration c: ColorCalibrationConfig, whiteMix: Double?, into out: inout [Double]) {
+                         calibration c: ColorCalibrationConfig, whiteMix: Double?, whiteGain: Double = 1,
+                         region: SegmentRegion? = nil, into out: inout [Double]) {
         guard width > 0, height > 0, stride >= width*4, hdr == nil || hdr?.count == width*height else {
             out.removeAll()
             return
@@ -116,7 +117,7 @@ struct LEDPrecisionSampler {
             && height - border.top - border.bottom >= max(8,height/4)
         let ox = clipped ? border.left : 0, oy = clipped ? border.top : 0
         let w = width - ox - (clipped ? border.right : 0), h = height - oy - (clipped ? border.bottom : 0)
-        let dh = max(1, min(h, Int((Double(h)*layout.hDepthRatio).rounded())))
+        let dh = region == .ambient ? h : max(1, min(h, Int((Double(h)*layout.hDepthRatio).rounded())))
         let dw = max(1, min(w, Int((Double(w)*layout.vDepthRatio).rounded())))
         let channels = whiteMix == nil ? 3 : 4
         let count = layout.outputLEDCount * channels
@@ -161,7 +162,55 @@ struct LEDPrecisionSampler {
             out[j] = Double(rgb.x) - white
             out[j+1] = Double(rgb.y) - white
             out[j+2] = Double(rgb.z) - white
-            if channels == 4 { out[j+3] = white }
+            if channels == 4 { out[j+3] = min(255, white * whiteGain) }
+        }
+    }
+}
+
+struct SegmentSampler {
+    private var samplers = [LEDPrecisionSampler]()
+    private var scratch = [Double]()
+
+    mutating func sample(_ route: WLEDOutputRoute, base: UnsafeRawPointer, width: Int, height: Int,
+                         stride: Int, hdr: [SIMD3<Float>]?, exposure: Double?, border: DetectedBorder,
+                         layout: WLEDLayoutConfig, calibration: ColorCalibrationConfig, into output: inout [Double]) {
+        if samplers.count != route.spans.count {
+            samplers = Array(repeating: LEDPrecisionSampler(), count: route.spans.count)
+        }
+        output.removeAll(keepingCapacity: true)
+        let channels = route.channels
+        for (index, span) in route.spans.enumerated() {
+            let profile = span.profile
+            var color = calibration
+            color.brightness *= profile.brightness
+            color.gammaRed *= profile.gamma
+            color.gammaGreen *= profile.gamma
+            color.gammaBlue *= profile.gamma
+            color.gainRed *= profile.red
+            color.gainGreen *= profile.green
+            color.gainBlue *= profile.blue
+            if profile.region == .solid {
+                color.cube = nil
+                let rgb = LEDPrecisionSampler.calibrate(.one, color)
+                let w = Double(min(rgb.x,rgb.y,rgb.z)) * (route.whiteMix ?? 0)
+                scratch = [Double(rgb.x)-w,Double(rgb.y)-w,Double(rgb.z)-w]
+                if channels == 4 { scratch.append(min(255,w*route.whiteGain)) }
+            } else {
+                let local = span.layout(layout)
+                guard profile.region != .perimeter || local.outputLEDCount == span.count else {
+                    output.removeAll(); return
+                }
+                samplers[index].sample(base: base, width: width, height: height, stride: stride,
+                    hdr: hdr, pqExposure: exposure, border: border, layout: local, calibration: color,
+                    whiteMix: route.whiteMix, whiteGain: route.whiteGain, region: profile.region, into: &scratch)
+            }
+            guard scratch.count == channels || scratch.count == span.count * channels else {
+                output.removeAll(); return
+            }
+            for led in 0..<span.count {
+                let pos = scratch.count == channels ? 0 : (profile.reverse ? span.count-1-led : led)*channels
+                for c in 0..<channels { output.append(scratch[pos+c]) }
+            }
         }
     }
 }

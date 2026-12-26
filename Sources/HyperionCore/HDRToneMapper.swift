@@ -48,7 +48,7 @@ public enum HDRToneMapper {
 
     private static func byte(_ x: Float) -> UInt8 { UInt8(clamping: Int((x*255).rounded())) }
 
-    static func mapFloat(_ word: UInt32, exposure: Double) -> SIMD3<Float> {
+    static func mapFloat(_ word: UInt32, exposure: Double, sdrBlend: Double = 0) -> SIMD3<Float> {
         let pr = pqNits[Int((word >> 20) & 1023)]
         let pg = pqNits[Int((word >> 10) & 1023)]
         let pb = pqNits[Int(word & 1023)]
@@ -58,7 +58,8 @@ public enum HDRToneMapper {
         let b = -0.019638 * pr - 0.078636 * pg + 1.098274 * pb
         let y = max(0, 0.2126 * r + 0.7152 * g + 0.0722 * b)
         guard y > 0 else { return .zero }
-        let mapped = compressLuminance(y * exposure)
+        let compressed = compressLuminance(y * exposure)
+        let mapped = compressed + sdrBlend * (min(1, y / 203) - compressed)
         let scale = mapped / y
         let rs = r * scale, gs = g * scale, bs = b * scale
         // Compress chroma towards the neutral of equal luminance, preserving the tone curve.
@@ -80,7 +81,7 @@ public enum HDRToneMapper {
     }
 
     static func convert(baseAddress: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int,
-                        exposure: Double, keepFloat: Bool, into output: inout [UInt8], rgb: inout [SIMD3<Float>]) -> Bool {
+                        exposure: Double, keepFloat: Bool, sdrBlend: Double = 0, into output: inout [UInt8], rgb: inout [SIMD3<Float>]) -> Bool {
         guard (1...640).contains(width), (1...360).contains(height), bytesPerRow >= width * 4 else { return false }
         if keepFloat && rgb.count != width*height { rgb = Array(repeating: .zero, count: width*height) }
         let count = width * height * 4
@@ -88,7 +89,7 @@ public enum HDRToneMapper {
         for y in 0..<height {
             for x in 0..<width {
                 let word = UInt32(littleEndian: baseAddress.loadUnaligned(fromByteOffset: y * bytesPerRow + x * 4, as: UInt32.self))
-                let v = mapFloat(word, exposure: exposure)
+                let v = mapFloat(word, exposure: exposure, sdrBlend: sdrBlend)
                 if keepFloat { rgb[y*width+x] = v }
                 let i = (y * width + x) * 4
                 output[i] = byte(v.z); output[i + 1] = byte(v.y); output[i + 2] = byte(v.x); output[i + 3] = 255
@@ -101,6 +102,9 @@ public enum HDRToneMapper {
 /// Estimate the 98th percentile of visible highlights on a sparse grid.
 /// Ignore letterbox black and hold gain through fades. Compress fast, lift slowly.
 struct HDRAdaptation {
+    private(set) var highRange = false
+    private(set) var sdrBlend = 1.0
+    private var switchingSince: TimeInterval?
     private var gain = 1.0
     private var last: TimeInterval?
     private var bins = [Int](repeating: 0, count: 128)
@@ -122,6 +126,19 @@ struct HDRAdaptation {
             rank -= bins[i]
             if rank < 0 {
                 let peak = HDRToneMapper.luminanceNits(pqCode: i*8 + 4)
+                // A brief specular flash should not change the transfer curve.
+                let dtBlend = min(0.25, max(0, now - (last ?? now)))
+                if last == nil {
+                    highRange = peak > 260
+                    sdrBlend = highRange ? 0 : 1
+                } else if highRange ? peak < 215 : peak > 260 {
+                    if switchingSince == nil { switchingSince = now }
+                    if now - (switchingSince ?? now) >= (highRange ? 1.0 : 0.12) {
+                        highRange.toggle()
+                        switchingSince = nil
+                    }
+                } else { switchingSince = nil }
+                sdrBlend += ((highRange ? 0.0 : 1.0) - sdrBlend) * (1 - exp(-dtBlend / 0.16))
                 let target = min(1.35, max(0.55, pow(400/max(1,peak), 0.22)))
                 let dt = min(0.25, max(0, now - (last ?? now)))
                 let alpha = last == nil ? 1 : 1 - exp(-dt / (target < gain ? 0.18 : 0.85))

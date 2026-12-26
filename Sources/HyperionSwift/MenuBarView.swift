@@ -153,7 +153,11 @@ struct MenuBarView: View {
                 .help("打开 Web 管理页")
             }
 
-            if state.isPausedForOverride {
+            if !state.stage.isEmpty && inst.isEnabled {
+                Text(state.stage + (state.socketConnected ? " · WebSocket" : ""))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if state.isPausedForOverride {
                 Text("屏幕同步已暂停")
                     .font(.caption2)
                     .foregroundStyle(.orange)
@@ -164,7 +168,7 @@ struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            if inst.backendKind == .wled, let info = state.wledInfo, info.ledCount > 0, info.ledCount != inst.wled.layout.outputLEDCount {
+            if inst.backendKind == .wled, let info = state.wledInfo, inst.wled.segmentID == nil, inst.wled.segments?.isEmpty != false, info.ledCount > 0, info.ledCount != inst.wled.layout.outputLEDCount {
                 Text("灯珠数不匹配：设备 \(info.ledCount) / 输出 \(inst.wled.layout.outputLEDCount)")
                     .font(.caption2)
                     .foregroundStyle(.orange)
