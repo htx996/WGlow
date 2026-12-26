@@ -7,47 +7,64 @@ struct MenuBarView: View {
     var onOpenApp: () -> Void = {}
     var onQuit: () -> Void = { NSApp.terminate(nil) }
 
+    var onSizeChange: () -> Void = {}
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerSection
-
-            Divider()
-                .opacity(0.35)
-
-            if !controller.hasPermission {
-                permissionBanner
-            }
-
-            if let err = controller.globalError, !err.isEmpty {
-                errorBanner(err)
-            }
-            if let message = controller.displayWaitMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if controller.isWaitingForResume {
-                Text("已暂停 · 等待解锁或实际键鼠操作后恢复")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            instancesSection
-
-            Divider()
-                .opacity(0.35)
-
-            quickColorSection
-
-            Divider()
-                .opacity(0.35)
-
-            footerSection
+        ViewThatFits(in: .vertical) {
+            panel(scrollDevices: false)
+            panel(scrollDevices: true)
+            // Very short screens still need access to every action.
+            ScrollView { panel(scrollDevices: false) }
         }
         .padding(14)
-        .frame(width: 330)
-        .background(Color.clear)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func panel(scrollDevices: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerSection
+            Divider()
+            if scrollDevices {
+                ScrollView { devices }
+                    .frame(minHeight: 82, idealHeight: 82, maxHeight: .infinity)
+            } else {
+                devices
+            }
+            Divider()
+            quickColorSection
+            Divider()
+            footerSection
+        }
+    }
+
+    private var devices: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !controller.hasPermission { permissionBanner }
+            if let message = controller.globalError, !message.isEmpty {
+                errorBanner(message)
+            }
+            if let message = controller.displayWaitMessage {
+                Label(message, systemImage: "display")
+                    .font(.callout)
+            }
+            if controller.isWaitingForResume {
+                Label("解锁并操作键盘或鼠标后恢复", systemImage: "pause.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            instancesSection
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in onSizeChange() }
+    }
+
+    private var statusText: String {
+        if controller.isWaitingForResume { return "已暂停" }
+        if controller.displayWaitMessage != nil { return "等待显示器" }
+        if controller.isCapturing { return hasOverrideActive ? "手动控制中" : "同步中" }
+        if controller.captureRequested { return "启动中" }
+        return "待机"
     }
 
     private var headerSection: some View {
@@ -58,6 +75,9 @@ struct MenuBarView: View {
                     .frame(width: 8, height: 8)
                 Text("WGlow")
                     .font(.headline)
+                Text(statusText)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             Button(action: { controller.toggleCapture() }) {
@@ -78,7 +98,7 @@ struct MenuBarView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("需要屏幕录制权限")
                     .font(.caption.weight(.semibold))
-                Text("授权后才可使用 ScreenCaptureKit 抓屏")
+                Text("允许录制屏幕后即可同步灯光")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -93,13 +113,14 @@ struct MenuBarView: View {
     }
 
     private func errorBanner(_ text: String) -> some View {
-        Text(text)
-            .font(.caption2)
-            .foregroundStyle(.red)
-            .lineLimit(3)
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        Label {
+            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var instancesSection: some View {
@@ -115,7 +136,7 @@ struct MenuBarView: View {
         let instID = inst.id
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Toggle("", isOn: Binding(
+                Toggle("启用 \(inst.name)", isOn: Binding(
                     get: { controller.config.instances.first(where: { $0.id == instID })?.isEnabled ?? false },
                     set: { val in controller.setInstanceEnabled(id: instID, enabled: val) }
                 ))
@@ -127,7 +148,7 @@ struct MenuBarView: View {
                     .frame(width: 7, height: 7)
 
                 Text(inst.name)
-                    .font(.subheadline.weight(.medium))
+                    .font(.body.weight(.medium))
                     .lineLimit(1)
 
                 Spacer()
@@ -140,6 +161,7 @@ struct MenuBarView: View {
                             .foregroundStyle(info.isOn ? .green : .secondary)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(info.isOn ? "关闭 WLED" : "打开 WLED")
                     .help(info.isOn ? "关闭 WLED" : "打开 WLED")
                 }
 
@@ -150,17 +172,18 @@ struct MenuBarView: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("打开 Web 管理页")
+                .accessibilityLabel("打开设备管理页")
+                .help("打开设备管理页")
             }
 
-            if !state.stage.isEmpty && inst.isEnabled {
+            if state.isPausedForOverride {
+                Text("屏幕同步已暂停")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !state.stage.isEmpty && inst.isEnabled {
                 Text(state.stage + (state.socketConnected ? " · WebSocket" : ""))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if state.isPausedForOverride {
-                Text("屏幕同步已暂停")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
             }
 
             if inst.capture.blackBorder.enabled && controller.isCapturing && inst.isEnabled && !state.detectedBorder.isZero {
@@ -173,11 +196,12 @@ struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
-            if let err = state.lastError, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
+            if let err = state.lastError, !err.isEmpty, err != controller.globalError {
+                Label {
+                    Text(err).font(.callout).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                }
             }
             if inst.isEnabled && inst.backendKind == .wled && state.needsWLEDLiveTakeover {
                 Text("请先停止其他实时控制器，再清除旧实时模式。")
@@ -195,26 +219,22 @@ struct MenuBarView: View {
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
-        )
     }
 
     private struct QuickEffect: Identifiable {
         let id: Int
         let title: String
         let icon: String
-        let colors: [Color]
+        let color: Color
     }
 
     private static let quickEffects: [QuickEffect] = [
-        QuickEffect(id: 9, title: "彩虹", icon: "rainbow", colors: [.red, .yellow, .green, .blue, .purple]),
-        QuickEffect(id: 38, title: "极光", icon: "wind", colors: [.mint, .cyan, .purple]),
-        QuickEffect(id: 66, title: "火焰", icon: "flame.fill", colors: [.orange, .red]),
-        QuickEffect(id: 101, title: "海浪", icon: "water.waves", colors: [.cyan, .blue]),
-        QuickEffect(id: 76, title: "流星", icon: "sparkles", colors: [.indigo, .cyan]),
-        QuickEffect(id: 2, title: "呼吸", icon: "waveform.path.ecg", colors: [.warmWhite, .pink])
+        QuickEffect(id: 9, title: "彩虹", icon: "rainbow", color: .purple),
+        QuickEffect(id: 38, title: "极光", icon: "wind", color: .mint),
+        QuickEffect(id: 66, title: "火焰", icon: "flame.fill", color: .orange),
+        QuickEffect(id: 101, title: "海浪", icon: "water.waves", color: .blue),
+        QuickEffect(id: 76, title: "流星", icon: "sparkles", color: .indigo),
+        QuickEffect(id: 2, title: "呼吸", icon: "waveform.path.ecg", color: .pink)
     ]
 
     private var hasOverrideActive: Bool {
@@ -264,32 +284,20 @@ struct MenuBarView: View {
 
             // 底部操作：恢复流光溢彩 / 刷新设备
             HStack(spacing: 8) {
+                let resume = Button {
+                    Task {
+                        for inst in controller.config.instances where inst.isEnabled {
+                            await controller.resumeLiveStream(id: inst.id)
+                        }
+                    }
+                } label: {
+                    Label("恢复流光溢彩", systemImage: "tv.and.mediabox")
+                        .frame(maxWidth: .infinity)
+                }
                 if hasOverrideActive {
-                    Button {
-                        Task {
-                            for inst in controller.config.instances where inst.isEnabled {
-                                await controller.resumeLiveStream(id: inst.id)
-                            }
-                        }
-                    } label: {
-                        Label("恢复流光溢彩", systemImage: "tv.and.mediabox")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                    resume.buttonStyle(.borderedProminent)
                 } else {
-                    Button {
-                        Task {
-                            for inst in controller.config.instances where inst.isEnabled {
-                                await controller.resumeLiveStream(id: inst.id)
-                            }
-                        }
-                    } label: {
-                        Label("恢复流光溢彩", systemImage: "tv.and.mediabox")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    resume.buttonStyle(.bordered)
                 }
 
                 Button {
@@ -306,12 +314,6 @@ struct MenuBarView: View {
                 .help("刷新所有设备状态")
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
-        )
     }
 
     private func effectTile(_ effect: QuickEffect) -> some View {
@@ -321,12 +323,6 @@ struct MenuBarView: View {
                 && st.isPausedForOverride
                 && st.wledInfo?.currentEffectID == effect.id
         }
-        let gradient = LinearGradient(
-            colors: effect.colors,
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-
         return Button {
             Task {
                 for inst in controller.config.instances where inst.isEnabled && inst.backendKind == .wled {
@@ -334,40 +330,22 @@ struct MenuBarView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(gradient)
-                    .frame(width: 14, height: 14)
-                    .overlay(
-                        Image(systemName: effect.icon)
-                            .font(.system(size: 7.5, weight: .bold))
-                            .foregroundStyle(.white)
-                    )
-                Text(effect.title)
-                    .font(.caption.weight(isActive ? .semibold : .medium))
-                    .lineLimit(1)
+            Label {
+                Text(effect.title).lineLimit(1)
+            } icon: {
+                Image(systemName: isActive ? "checkmark" : effect.icon)
+                    .foregroundStyle(isActive ? Color.accentColor : effect.color)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .padding(.horizontal, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 9)
-                    .fill(isActive ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.055))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(isActive ? Color.accentColor.opacity(0.75) : Color.white.opacity(0.18), lineWidth: isActive ? 1.0 : 0.6)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .disabled(!hasEnabledWLED)
-        .opacity(hasEnabledWLED ? 1.0 : 0.45)
         .help("切换 WLED 特效：\(effect.title)")
     }
 
     private func colorDot(_ color: Color, rgb: (Int, Int, Int), label: String) -> some View {
-        let isBlack = rgb.0 == 0 && rgb.1 == 0 && rgb.2 == 0
         return Button {
             Task {
                 for inst in controller.config.instances where inst.isEnabled {
@@ -375,15 +353,12 @@ struct MenuBarView: View {
                 }
             }
         } label: {
-            Circle()
-                .fill(color)
-                .frame(width: 18, height: 18)
-                .overlay(
-                    Circle().stroke(isBlack ? Color.white.opacity(0.45) : Color.primary.opacity(0.18), lineWidth: 1)
-                )
-                .shadow(color: isBlack ? .clear : color.opacity(0.35), radius: 2, y: 1)
+            Image(systemName: "circle.fill")
+                .font(.title2)
+                .foregroundStyle(color)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
+        .accessibilityLabel(label)
         .help(label)
     }
 
@@ -393,8 +368,8 @@ struct MenuBarView: View {
                 get: { controller.launchAtLogin },
                 set: { controller.applyLaunchAtLogin($0) }
             ))
-            .toggleStyle(.checkbox)
-            .font(.caption)
+            .toggleStyle(.switch)
+            .controlSize(.small)
             .disabled(!LaunchAtLoginManager.isBundledApp)
 
             Spacer()

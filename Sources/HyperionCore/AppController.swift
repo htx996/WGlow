@@ -394,7 +394,7 @@ public final class AppController: ObservableObject {
         do {
             try openJournal().save(nil, for: id)
             pendingWLEDRecovery[id] = nil
-        } catch { globalError = error.localizedDescription }
+        } catch { globalError = error.wglowMessage }
     }
 
     public func retryWLEDRecovery() async {
@@ -412,7 +412,7 @@ public final class AppController: ObservableObject {
     private func restoreInterruptedSessions() async {
         let store: WLEDRecoveryStore
         do { store = try openJournal() }
-        catch { globalError = error.localizedDescription; return }
+        catch { globalError = error.wglowMessage; return }
         let pending = store.records.filter { wledLeases[$0.key] == nil }
         guard !pending.isEmpty else { return }
         recoveringWLED = true
@@ -430,7 +430,7 @@ public final class AppController: ObservableObject {
                         } catch WLEDRecoveryError.active where attempt == 0 {
                             // Allow a recently interrupted DDP sender to expire naturally.
                             try? await Task.sleep(nanoseconds: 2_600_000_000)
-                        } catch { return (id, error.localizedDescription) }
+                        } catch { return (id, error.wglowMessage) }
                     }
                     return (id, WLEDRecoveryError.active.localizedDescription)
                 }
@@ -442,7 +442,7 @@ public final class AppController: ObservableObject {
                     do {
                         try store.save(nil, for: id)
                         pendingWLEDRecovery[id] = nil
-                    } catch { pendingWLEDRecovery[id] = error.localizedDescription }
+                    } catch { pendingWLEDRecovery[id] = error.wglowMessage }
                 }
             }
         }
@@ -886,7 +886,7 @@ public final class AppController: ObservableObject {
             configBackupMessage = "已导出配置：\(url.lastPathComponent)"
         } catch {
             configBackupIsError = true
-            configBackupMessage = "导出失败：\(error.localizedDescription)"
+            configBackupMessage = "导出失败：\(error.wglowMessage)"
         }
     }
 
@@ -909,7 +909,7 @@ public final class AppController: ObservableObject {
             }
         } catch {
             configBackupIsError = true
-            configBackupMessage = "导入失败：\(error.localizedDescription)"
+            configBackupMessage = "导入失败：\(error.wglowMessage)"
         }
     }
 
@@ -1035,7 +1035,7 @@ public final class AppController: ObservableObject {
         await restoreInterruptedSessions()
         guard lifecycleGeneration == generation else { return }
         do { try config.validate() } catch {
-            globalError = error.localizedDescription
+            globalError = error.wglowMessage
             captureRequested = false
             return
         }
@@ -1156,8 +1156,8 @@ public final class AppController: ObservableObject {
                 } catch {
                     guard lifecycleGeneration == generation else { return }
                     updateRuntime(id: inst.id) {
-                        $0.lastError = error.localizedDescription
-                        $0.status = .failed(error.localizedDescription)
+                        $0.lastError = error.wglowMessage
+                        $0.status = .failed(error.wglowMessage)
                         if let wledError = error as? WLEDJSONError {
                             switch wledError {
                             case .alreadyLive, .realtimeStillActive: $0.needsWLEDLiveTakeover = true
@@ -1274,7 +1274,7 @@ public final class AppController: ObservableObject {
                         self.globalError = captureError.localizedDescription
                         self.invalidate(group, reason: captureError.localizedDescription)
                     } else {
-                        self.invalidate(group, reason: error.localizedDescription)
+                        self.invalidate(group, reason: error.wglowMessage)
                     }
                 }
             }
@@ -1297,10 +1297,10 @@ public final class AppController: ObservableObject {
                 guard lifecycleGeneration == generation else { return }
                 startedCount += 1
             } catch {
-                globalError = error.localizedDescription
+                globalError = error.wglowMessage
                 failedIDs.append(contentsOf: memberIDs)
                 for id in memberIDs {
-                    updateRuntime(id: id) { $0.lastError = error.localizedDescription; $0.status = .failed(error.localizedDescription) }
+                    updateRuntime(id: id) { $0.lastError = error.wglowMessage; $0.status = .failed(error.wglowMessage) }
                 }
             }
         }
@@ -1347,7 +1347,7 @@ public final class AppController: ObservableObject {
                         case .differentRealtimeSource, .externalOff: foreign = true
                         default: foreign = false
                         }
-                        return (inst.id, error.localizedDescription, foreign)
+                        return (inst.id, error.wglowMessage, foreign)
                     }
                 }
             }
@@ -1542,7 +1542,7 @@ public final class AppController: ObservableObject {
                 try openJournal().save(nil, for: id)
                 wledLeases.removeValue(forKey: id)
             } catch {
-                deferRecovery(id: id, reason: error.localizedDescription)
+                deferRecovery(id: id, reason: error.wglowMessage)
             }
         }
     }
@@ -1561,7 +1561,7 @@ public final class AppController: ObservableObject {
             deferRecovery(id: id, reason: conflict.localizedDescription)
         } catch {
             health.add(.releaseFailed, id)
-            updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error.localizedDescription)" }
+            updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error.wglowMessage)" }
             globalError = "WLED \(lease.server.host) 状态恢复失败；再次停止或启动时将重试。"
         }
     }
@@ -1777,7 +1777,7 @@ public final class AppController: ObservableObject {
                     guard try WLEDOutputRoute.resolve(lease.server, current) == lease.route else {
                         throw WLEDOutputRoute.Failure.segment
                     }
-                } catch { conflict = error.localizedDescription }
+                } catch { conflict = error.wglowMessage }
                 if conflict == nil {
                     var info = self.state(for: id).wledInfo
                     info?.isOn = current.isOn
@@ -2026,7 +2026,7 @@ public final class AppController: ObservableObject {
             try LaunchAtLoginManager.setEnabled(enabled)
             launchAtLogin = LaunchAtLoginManager.isEnabled
         } catch {
-            globalError = "设置开机自启失败：\(error.localizedDescription)"
+            globalError = "设置开机自启失败：\(error.wglowMessage)"
             launchAtLogin = LaunchAtLoginManager.isEnabled
         }
     }
@@ -2049,7 +2049,7 @@ public final class AppController: ObservableObject {
                 }
             } catch {
                 updateRuntime(id: id) {
-                    $0.lastError = error.localizedDescription
+                    $0.lastError = error.wglowMessage
                 }
             }
         case .hyperion:
@@ -2064,7 +2064,7 @@ public final class AppController: ObservableObject {
                 }
             } catch {
                 updateRuntime(id: id) {
-                    $0.lastError = error.localizedDescription
+                    $0.lastError = error.wglowMessage
                 }
             }
         }
@@ -2222,7 +2222,7 @@ public final class AppController: ObservableObject {
         } catch {
             if resuming { await client?.setPausedAndWait(true) }
             if pausedHere && generation == lifecycleGeneration { client?.setPaused(false) }
-            updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+            updateRuntime(id: id) { $0.lastError = error.wglowMessage }
         }
     }
 
@@ -2254,7 +2254,7 @@ public final class AppController: ObservableObject {
                     config: inst.hyperion
                 )
             } catch {
-                updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                updateRuntime(id: id) { $0.lastError = error.wglowMessage }
             }
         }
     }
@@ -2271,7 +2271,7 @@ public final class AppController: ObservableObject {
             do {
                 try await hyperionJSONRPCClient.clearPriority(inst.hyperion.priority, config: inst.hyperion)
             } catch {
-                updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                updateRuntime(id: id) { $0.lastError = error.wglowMessage }
             }
         }
     }
@@ -2282,7 +2282,7 @@ public final class AppController: ObservableObject {
             try await hyperionJSONRPCClient.setComponentState(component: component, enabled: enabled, config: inst.hyperion)
             await refreshDeviceInfo(for: id)
         } catch {
-            updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+            updateRuntime(id: id) { $0.lastError = error.wglowMessage }
         }
     }
 
@@ -2292,7 +2292,7 @@ public final class AppController: ObservableObject {
             try await hyperionJSONRPCClient.setAdjustment(adjustment, config: inst.hyperion)
             await refreshDeviceInfo(for: id)
         } catch {
-            updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+            updateRuntime(id: id) { $0.lastError = error.wglowMessage }
         }
     }
 
@@ -2375,7 +2375,7 @@ public final class AppController: ObservableObject {
                 locatorRoute = route
                 nextLocatorCheck = ProcessInfo.processInfo.systemUptime + 4
                 beginLocator(for: id, mode: mode)
-            } catch { updateRuntime(id: id) { $0.lastError = error.localizedDescription } }
+            } catch { updateRuntime(id: id) { $0.lastError = error.wglowMessage } }
         }
     }
 
@@ -2425,7 +2425,7 @@ public final class AppController: ObservableObject {
                 } catch {
                     guard token == locatorRequest, locatingInstanceID == id else { return }
                     stopStartLEDLocator()
-                    updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                    updateRuntime(id: id) { $0.lastError = error.wglowMessage }
                 }
             }
         }

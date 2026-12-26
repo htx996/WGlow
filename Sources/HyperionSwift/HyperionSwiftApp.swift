@@ -5,13 +5,11 @@ import HyperionCore
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private let controller = AppController()
     private var statusItem: NSStatusItem?
-    private var menuBarPanel: NSPanel?
+    private let popover = NSPopover()
     private var menuBarHosting: NSHostingController<MenuBarView>?
-    private var panelGlobalMonitor: Any?
-    private var panelLocalMonitor: Any?
     private var settingsWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
     private var appearanceObservation: NSKeyValueObservation?
@@ -39,6 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         setupStatusItem()
         setupPopover()
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.fitSettingsWindow()
+                self?.resizePopover()
+            }
+            .store(in: &cancellables)
         setupClickOutsideToEndEditing()
         observeCaptureStateForIcon()
         controller.handleAppLaunched()
@@ -132,62 +137,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onQuit: { [weak self] in
                 self?.closePopover()
                 NSApp.terminate(nil)
+            },
+            onSizeChange: { [weak self] in
+                DispatchQueue.main.async { self?.resizePopover() }
             }
         )
         let hosting = NSHostingController(rootView: root)
-        hosting.view.wantsLayer = true
-        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
-        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        hosting.sizingOptions = []
         menuBarHosting = hosting
+        popover.delegate = self
+        popover.contentViewController = hosting
+        popover.behavior = .transient
+    }
 
-        func legacyContainer() -> NSView {
-            let visual = NSVisualEffectView()
-            visual.material = .popover
-            visual.blendingMode = .behindWindow
-            visual.state = .active
-            visual.wantsLayer = true
-            visual.layer?.cornerRadius = 18
-            visual.layer?.masksToBounds = true
-            visual.addSubview(hosting.view)
-            NSLayoutConstraint.activate([
-                hosting.view.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
-                hosting.view.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
-                hosting.view.topAnchor.constraint(equalTo: visual.topAnchor),
-                hosting.view.bottomAnchor.constraint(equalTo: visual.bottomAnchor)
-            ])
-            return visual
-        }
-
-        let container: NSView
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 22
-            glass.contentView = hosting.view
-            container = glass
-        } else {
-            container = legacyContainer()
-        }
-        #else
-        container = legacyContainer()
-        #endif
-
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 330, height: 340),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .statusBar
-        panel.collectionBehavior = [.transient, .moveToActiveSpace, .ignoresCycle]
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.contentView = container
-        menuBarPanel = panel
+    func popoverDidClose(_ notification: Notification) {
+        updateUIVisibility()
     }
 
     private func observeCaptureStateForIcon() {
@@ -252,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updateUIVisibility() {
-        let popOpen = menuBarPanel?.isVisible ?? false
+        let popOpen = popover.isShown
         let winOpen = settingsWindow?.isVisible ?? false
         controller.isUIVisible = popOpen || winOpen
     }
@@ -264,85 +228,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
-        guard let panel = menuBarPanel, let hosting = menuBarHosting, !panel.isVisible else { return }
-
-        // 先按 SwiftUI 真实内容高度计算面板尺寸，并贴合状态栏图标下方居中浮起（留 6pt 呼吸间距）
-        hosting.view.layoutSubtreeIfNeeded()
-        let fitted = hosting.view.fittingSize
-        let panelWidth = max(330, fitted.width)
-        let panelHeight = max(200, fitted.height)
-
-        if let buttonWin = button.window {
-            let buttonRect = buttonWin.convertToScreen(button.convert(button.bounds, to: nil))
-            var originX = buttonRect.midX - panelWidth / 2
-            var originY = buttonRect.minY - panelHeight - 6
-            if let screenFrame = (buttonWin.screen ?? NSScreen.main)?.visibleFrame {
-                originX = max(screenFrame.minX + 8, min(originX, screenFrame.maxX - panelWidth - 8))
-                originY = max(screenFrame.minY + 8, originY)
-            }
-            panel.setFrame(NSRect(x: originX, y: originY, width: panelWidth, height: panelHeight), display: true)
-        } else {
-            panel.setContentSize(NSSize(width: panelWidth, height: panelHeight))
-        }
-
-        panel.alphaValue = 0
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
-        installPanelDismissMonitors()
+        guard !popover.isShown else { return }
+        resizePopover(forOpening: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         updateUIVisibility()
     }
 
-    private func isPointInsideStatusItem(_ screenPoint: NSPoint) -> Bool {
-        guard let buttonWin = statusItem?.button?.window else { return false }
-        return buttonWin.frame.insetBy(dx: -4, dy: -4).contains(screenPoint)
-    }
-
-    private func installPanelDismissMonitors() {
-        removePanelDismissMonitors()
-        panelGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            let point = NSEvent.mouseLocation
-            Task { @MainActor in
-                guard let self, !self.isPointInsideStatusItem(point) else { return }
-                self.closePopover()
-            }
-        }
-        panelLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-            guard let self, let panel = self.menuBarPanel, panel.isVisible else { return event }
-            if event.type == .keyDown && event.keyCode == 53 {
-                self.closePopover()
-                return nil
-            }
-            if event.type == .leftMouseDown || event.type == .rightMouseDown {
-                let point = NSEvent.mouseLocation
-                if event.window !== panel
-                    && event.window !== self.statusItem?.button?.window
-                    && !self.isPointInsideStatusItem(point) {
-                    self.closePopover()
-                }
-            }
-            return event
-        }
-    }
-
-    private func removePanelDismissMonitors() {
-        if let m = panelGlobalMonitor {
-            NSEvent.removeMonitor(m)
-            panelGlobalMonitor = nil
-        }
-        if let m = panelLocalMonitor {
-            NSEvent.removeMonitor(m)
-            panelLocalMonitor = nil
-        }
+    private func resizePopover(forOpening: Bool = false) {
+        guard forOpening || popover.isShown,
+              let hosting = menuBarHosting,
+              let screen = statusItem?.button?.window?.screen ?? NSScreen.main else { return }
+        let limit = WindowLayout.menuLimit(visible: screen.visibleFrame)
+        let size = hosting.sizeThatFits(in: limit)
+        let target = CGSize(width: limit.width, height: min(limit.height, ceil(size.height)))
+        if popover.contentSize != target { popover.contentSize = target }
     }
 
     private func togglePopover(relativeTo button: NSStatusBarButton) {
-        guard let panel = menuBarPanel else { return }
-        if panel.isVisible {
+        if popover.isShown {
             closePopover()
         } else {
             showPopover(relativeTo: button)
@@ -350,9 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func closePopover() {
-        removePanelDismissMonitors()
-        menuBarPanel?.orderOut(nil)
-        updateUIVisibility()
+        popover.performClose(nil)
     }
 
     private func showRightClickMenu(from button: NSStatusBarButton) {
@@ -398,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func openSettingsWindow() {
         if let win = settingsWindow {
+            fitSettingsWindow()
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             updateUIVisibility()
@@ -405,24 +307,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let root = SettingsView(controller: controller)
-            .frame(minWidth: 680, minHeight: 620)
+            .frame(minWidth: 640, minHeight: 360)
         let hosting = NSHostingController(rootView: root)
         let win = NSWindow(contentViewController: hosting)
         win.title = "WGlow 设置"
-        win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        win.titlebarAppearsTransparent = true
-        win.titlebarSeparatorStyle = .none
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = false
-        win.setContentSize(NSSize(width: 720, height: 700))
-        win.center()
+        win.toolbarStyle = .unified
+        if let screen = statusItem?.button?.window?.screen ?? NSScreen.main {
+            win.setFrame(WindowLayout.settingsFrame(visible: screen.visibleFrame), display: false)
+        }
         win.isReleasedWhenClosed = false
         win.delegate = self
         settingsWindow = win
 
         win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
         updateUIVisibility()
+    }
+
+    private func fitSettingsWindow() {
+        guard let win = settingsWindow, !win.styleMask.contains(.fullScreen),
+              let screen = win.screen ?? NSScreen.main else { return }
+        let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame)
+        if frame != win.frame { win.setFrame(frame, display: true) }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

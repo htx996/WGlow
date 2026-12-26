@@ -205,7 +205,7 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
                 self.receiveLoop(on: conn)
                 self.pump()
             case .failed(let error), .waiting(let error):
-                self.handleDisconnect(reason: error.localizedDescription)
+                self.handleDisconnect(reason: error.wglowMessage)
             default: break
             }
         }
@@ -238,7 +238,7 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
         if request == .image { lastSendTime = ProcessInfo.processInfo.systemUptime }
         conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
             guard let self, let conn, conn === self.connection, let error else { return }
-            self.handleDisconnect(reason: error.localizedDescription)
+            self.handleDisconnect(reason: error.wglowMessage)
         })
         let timeout = DispatchWorkItem { [weak self, weak conn] in
             guard let self, let conn, conn === self.connection, self.awaiting != nil else { return }
@@ -256,7 +256,7 @@ public final class HyperionFlatBufferClient: @unchecked Sendable {
                 self.drainReplies()
             }
             guard conn === self.connection else { return }
-            if let error { self.handleDisconnect(reason: error.localizedDescription) }
+            if let error { self.handleDisconnect(reason: error.wglowMessage) }
             else if isComplete { self.handleDisconnect(reason: "服务端关闭连接") }
             else { self.receiveLoop(on: conn) }
         }

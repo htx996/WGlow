@@ -862,7 +862,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 // 即使画面先于 UDP 就绪，也从同一个最新屏幕帧初始化输出和平滑状态。
                 self.sendInitialScreenFrameIfReady()
             case .failed(let error), .waiting(let error):
-                self.recoverUDP(reason: error.localizedDescription)
+                self.recoverUDP(reason: error.wglowMessage)
             default: break
             }
         }
@@ -1416,7 +1416,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             )
             conn.send(content: packetScratch, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
-                if let error { self.recoverUDP(reason: error.localizedDescription) }
+                if let error { self.recoverUDP(reason: error.wglowMessage) }
                 else { self.recordCompletedFrame(connection: conn, stamp: stamp, revision: revision) }
             })
             return
@@ -1427,7 +1427,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             let isLast = idx == packets.count - 1
             conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
                 guard let self, let conn, conn === self.connection else { return }
-                if let error { self.recoverUDP(reason: error.localizedDescription) }
+                if let error { self.recoverUDP(reason: error.wglowMessage) }
                 else if isLast { self.recordCompletedFrame(connection: conn, stamp: stamp, revision: revision) }
             })
         }

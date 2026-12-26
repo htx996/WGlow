@@ -171,7 +171,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
         let snapshot: Snapshot
         do { snapshot = try await Snapshot() }
-        catch { throw ScreenCaptureError.streamStartFailed(error.localizedDescription) }
+        catch { throw ScreenCaptureError.streamStartFailed(error.wglowMessage) }
         guard let target = config.resolvedDisplay(in: snapshot.displays) else { throw ScreenCaptureError.displayNotFound }
         try await start(config: config, snapshot: snapshot, resolvedID: target.id)
     }
@@ -229,7 +229,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                 try await start(config: fallback, snapshot: snapshot, resolvedID: resolvedID)
                 return
             }
-            throw ScreenCaptureError.streamStartFailed(error.localizedDescription)
+            throw ScreenCaptureError.streamStartFailed(error.wglowMessage)
         }
 
         self.stream = newStream

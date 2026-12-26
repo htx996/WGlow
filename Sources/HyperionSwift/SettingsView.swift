@@ -49,8 +49,21 @@ struct SettingsView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    nativeToolbarTabBar(items: availableTabs, selected: activeTab)
+                .toolbar {
+                    ToolbarItem(placement: .principal) {
+                        Picker("设置分类", selection: Binding(
+                            get: { activeTab },
+                            set: { controller.selectedSettingsTab = $0 }
+                        )) {
+                            ForEach(availableTabs) { item in
+                                Label(item.title, systemImage: item.icon).tag(item.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .labelStyle(.titleAndIcon)
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
                 }
             } else {
                 Text("请先创建一个输出实例")
@@ -58,7 +71,6 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $controller.isPresentingAddWLEDSheet, onDismiss: {
             controller.dismissAddWLEDSheet()
         }) {
@@ -72,61 +84,6 @@ struct SettingsView: View {
         ) {
             RenameInstanceSheet(controller: controller)
         }
-    }
-
-    /// 适配 macOS 26/27 液态玻璃效果的悬浮分页工具栏（透明融合红黄绿标题栏区域）
-    private func nativeToolbarTabBar(items: [TabItem], selected: Int) -> some View {
-        ZStack {
-            // 顶部透明渐变遮罩，让滚动到玻璃胶囊下方的表单内容柔和过渡
-            LinearGradient(
-                colors: [
-                    Color(nsColor: .windowBackgroundColor).opacity(0.72),
-                    Color(nsColor: .windowBackgroundColor).opacity(0.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-
-            // 空白标题栏区域支持直接拖拽移动窗口
-            WindowDragArea()
-
-            HStack(spacing: 4) {
-                ForEach(items) { item in
-                    let isSelected = item.id == selected
-                    Button {
-                        controller.selectedSettingsTab = item.id
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 16, weight: .regular))
-                                .frame(height: 20)
-                            Text(item.title)
-                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
-                        }
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.75))
-                        .frame(minWidth: 74)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 8)
-                        .background(
-                            Capsule()
-                                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(4)
-            .background(
-                LiquidGlassBackground(cornerRadius: 22, interactive: true)
-            )
-            .shadow(color: Color.black.opacity(0.10), radius: 10, y: 3)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
-        }
-        .frame(height: 76)
-        .ignoresSafeArea(.container, edges: .top)
     }
 
     // MARK: - Safe UUID-Keyed Instance Binding
@@ -160,51 +117,45 @@ struct SettingsView: View {
                         : "\(inst.hyperion.host):\(inst.hyperion.flatBufferPort)"
 
                     HStack(spacing: 10) {
-                        Toggle("", isOn: Binding(
+                        Toggle("启用 \(inst.name)", isOn: Binding(
                             get: { controller.config.instances.first(where: { $0.id == inst.id })?.isEnabled ?? false },
                             set: { val in controller.setInstanceEnabled(id: inst.id, enabled: val) }
                         ))
                         .labelsHidden()
                         .toggleStyle(.checkbox)
 
-                        Circle()
-                            .fill(instanceStatusColor(rt.status))
-                            .frame(width: 8, height: 8)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(inst.name)
-                                    .font(.body.weight(isSelected ? .semibold : .regular))
-                                Text(inst.backendKind.shortName)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.secondary.opacity(0.15))
-                                    .clipShape(Capsule())
-                            }
-                            HStack(spacing: 6) {
-                                Text(hostText)
-                                    .font(.caption.monospacedDigit())
+                        Button {
+                            controller.config.selectedInstanceID = inst.id
+                        } label: {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(instanceStatusColor(rt.status))
+                                    .frame(width: 8, height: 8)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(inst.name)
+                                        .font(.body.weight(isSelected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(inst.backendKind.shortName)
+                                        Text(hostText).monospacedDigit().lineLimit(1)
+                                        if let count = rt.wledInfo?.ledCount, count > 0 {
+                                            Text("· \(count) 颗灯珠")
+                                        }
+                                    }
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
-                                if let ledCount = rt.wledInfo?.ledCount, ledCount > 0 {
-                                    Text("· \(ledCount) 颗灯珠")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Label("当前编辑", systemImage: "checkmark.circle.fill")
+                                        .font(.callout)
+                                        .foregroundStyle(.tint)
                                 }
                             }
+                            .contentShape(Rectangle())
                         }
-
-                        Spacer()
-
-                        if isSelected {
-                            Text("当前编辑")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                         Button {
                             controller.beginRenameInstance(inst)
@@ -215,27 +166,17 @@ struct SettingsView: View {
                         .buttonStyle(.borderless)
                         .help("重命名实例")
 
-                        Button {
+                        Button(role: .destructive) {
                             controller.removeInstance(id: inst.id)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
-                                .foregroundStyle(canDelete ? Color.red : Color.secondary.opacity(0.5))
                         }
                         .buttonStyle(.borderless)
                         .disabled(!canDelete)
                         .help("删除实例")
                     }
                     .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(isSelected ? Color.accentColor.opacity(0.08) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        controller.config.selectedInstanceID = inst.id
-                    }
                 }
 
                 HStack(spacing: 8) {
@@ -748,7 +689,7 @@ struct SettingsView: View {
                 if let i = controller.config.instances.firstIndex(where: { $0.id == id }) {
                     controller.config.instances[i].calibration.cube = cube
                 }
-            } catch { controller.cubeImportError = error.localizedDescription }
+            } catch { controller.cubeImportError = error.wglowMessage }
         }
     }
 
@@ -1071,7 +1012,7 @@ struct SettingsView: View {
                     Button("刷新") {
                         Task { await controller.refreshDeviceInfo(for: inst.id) }
                     }
-                    Button("打开 Web UI") {
+                    Button("打开设备管理页") {
                         controller.openWebUI(for: inst.id)
                     }
                 }
@@ -1364,21 +1305,25 @@ struct LEDLayoutPreview: View {
                     let isBoundary = pos.edgeCount >= 2 && (pos.indexInEdge == 0 || pos.indexInEdge == pos.edgeCount - 1)
                     let size: CGFloat = isCursor ? 14 : (isStart ? 13 : (isBoundary ? 8.5 : dotSize))
 
-                    Circle()
-                        .fill(dotColor(pos: pos, isCursor: isCursor, isBlacklisted: isUnmapped))
-                        .frame(width: size, height: size)
-                        .overlay(
-                            Circle()
-                                .stroke(
-                                    isCursor ? Color.primary : (isStart ? Color.white : Color.clear),
-                                    lineWidth: (isCursor || isStart) ? 1.8 : 0
-                                )
-                        )
-                        .shadow(color: isCursor ? Color.white.opacity(0.9) : (isStart ? edgeColor(pos.edge).opacity(0.75) : .clear), radius: 4)
-                        .contentShape(Circle().inset(by: -5))
-                        .onTapGesture {
-                            onSelectStartBaseIndex(pos.baseIndex)
-                        }
+                    Button {
+                        onSelectStartBaseIndex(pos.baseIndex)
+                    } label: {
+                        Circle()
+                            .fill(dotColor(pos: pos, isCursor: isCursor, isBlacklisted: isUnmapped))
+                            .frame(width: size, height: size)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        isCursor ? Color.primary : (isStart ? Color.white : Color.clear),
+                                        lineWidth: (isCursor || isStart) ? 1.8 : 0
+                                    )
+                            )
+                            .shadow(color: isCursor ? Color.white.opacity(0.9) : (isStart ? edgeColor(pos.edge).opacity(0.75) : .clear), radius: 4)
+                            .contentShape(Circle().inset(by: -5))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(physIdx.map { "物理灯珠 \($0)，设为起点" } ?? "未映射灯珠")
+                    .accessibilityAddTraits(isStart ? .isSelected : [])
                         .help(physIdx.map { "物理 #\($0)（点击设为起点）" } ?? "未映射（黑名单或超出硬件总数）")
                         .position(pt)
                 }
@@ -1632,65 +1577,3 @@ struct RenameInstanceSheet: View {
         .frame(width: 340)
     }
 }
-
-/// 原生 macOS 26/27 液态玻璃背景（`NSGlassEffectView` + `effectIsInteractive`），macOS 14–15 自动回退到半透明材质。
-struct LiquidGlassBackground: NSViewRepresentable {
-    var cornerRadius: CGFloat = 18
-    var interactive: Bool = false
-
-    func makeNSView(context: Context) -> NSView {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = cornerRadius
-            configureInteractive(glass)
-            return glass
-        }
-        #endif
-        let visual = NSVisualEffectView()
-        visual.material = .hudWindow
-        visual.blendingMode = .withinWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = cornerRadius
-        visual.layer?.masksToBounds = true
-        return visual
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *), let glass = nsView as? NSGlassEffectView {
-            glass.cornerRadius = cornerRadius
-            configureInteractive(glass)
-            return
-        }
-        #endif
-        if let visual = nsView as? NSVisualEffectView {
-            visual.layer?.cornerRadius = cornerRadius
-        }
-    }
-
-    private func configureInteractive(_ view: NSView) {
-        // 新 SDK 的属性可选；旧 SDK 仅编译已存在的 AppKit API。
-        if #available(macOS 27.0, *), view.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
-            view.setValue(interactive, forKey: "effectIsInteractive")
-        }
-    }
-}
-
-/// 允许在透明标题栏的空白区域直接拖动移动窗口。
-private struct WindowDragArea: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        DraggableNSView()
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class DraggableNSView: NSView {
-        override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
-        }
-    }
-}
-
