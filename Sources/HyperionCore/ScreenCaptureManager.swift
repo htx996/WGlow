@@ -19,6 +19,8 @@ public struct DisplayInfo: Identifiable, Equatable, Hashable, Sendable {
 public enum ScreenCaptureError: LocalizedError {
     case permissionDenied
     case displayNotFound
+    case unsupportedHDR
+    case unexpectedFrameFormat
     case streamStartFailed(String)
 
     public var errorDescription: String? {
@@ -27,6 +29,10 @@ public enum ScreenCaptureError: LocalizedError {
             return "缺少“屏幕录制”权限，请在系统设置 -> 隐私与安全性 -> 屏幕与系统音频录制中允许本应用。"
         case .displayNotFound:
             return "未找到目标显示器。"
+        case .unsupportedHDR:
+            return "HDR 采集需要 Apple Silicon 与 macOS 15 或更高版本。请使用 SDR 模式。"
+        case .unexpectedFrameFormat:
+            return "实际屏幕帧格式或 HDR 色彩标记与设置不一致，请切回 SDR 或检查系统。"
         case .streamStartFailed(let msg):
             return "无法启动 ScreenCaptureKit 采集：\(msg)"
         }
@@ -40,6 +46,15 @@ public enum ScreenCaptureError: LocalizedError {
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let captureQueue: DispatchQueue
     private var stream: SCStream?
+    private var expectedPixelFormat: OSType = kCVPixelFormatType_32BGRA
+    private var formatErrorReported = false
+
+    public static var supportsHDRCapture: Bool {
+        #if arch(arm64)
+        if #available(macOS 15.0, *) { return true }
+        #endif
+        return false
+    }
 
     public var onFrame: ((CVPixelBuffer) -> Void)?
     public var onError: ((Error) -> Void)?
@@ -122,8 +137,19 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             streamConfig.sourceRect = CGRect(x: x, y: y, width: w, height: h)
         }
 
-        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
-        streamConfig.colorSpaceName = CGColorSpace.sRGB
+        if config.dynamicRange == .hdrPQ {
+            guard Self.supportsHDRCapture else { throw ScreenCaptureError.unsupportedHDR }
+            if #available(macOS 15.0, *) {
+                streamConfig.captureDynamicRange = .hdrCanonicalDisplay
+                streamConfig.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked
+                streamConfig.colorSpaceName = CGColorSpace.displayP3_PQ_EOTF
+            }
+        } else {
+            streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+            streamConfig.colorSpaceName = CGColorSpace.sRGB
+        }
+        expectedPixelFormat = streamConfig.pixelFormat
+        formatErrorReported = false
         streamConfig.showsCursor = config.showsCursor
         streamConfig.queueDepth = 3
         let fps = max(1, min(120, config.maxFPS))
@@ -172,8 +198,24 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
             }
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferGetWidth(pixelBuffer) > 0, CVPixelBufferGetHeight(pixelBuffer) > 0 else { return }
+        var matches = CVPixelBufferGetPixelFormatType(pixelBuffer) == expectedPixelFormat
+        if expectedPixelFormat == kCVPixelFormatType_ARGB2101010LEPacked {
+            // Reject explicit conflicting metadata. Missing attachments use the explicitly requested space.
+            if let transfer = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String {
+                matches = matches && transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+            }
+            if let primaries = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String {
+                matches = matches && primaries == (kCVImageBufferColorPrimaries_P3_D65 as String)
+            }
+        }
+        guard matches else {
+            if !formatErrorReported {
+                formatErrorReported = true
+                onError?(ScreenCaptureError.unexpectedFrameFormat)
+            }
+            return
+        }
         onFrame?(pixelBuffer)
     }
 

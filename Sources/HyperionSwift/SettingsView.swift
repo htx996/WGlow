@@ -785,6 +785,17 @@ struct SettingsView: View {
                     labeledNumberField("目标高", value: $controller.config.instances[index].capture.targetHeight, minValue: 9, maxValue: 360)
                     Stepper("FPS: \(controller.config.instances[index].capture.maxFPS)", value: $controller.config.instances[index].capture.maxFPS, in: 5...60, step: 5)
                 }
+                Picker("采集动态范围", selection: Binding(
+                    get: { controller.config.instances[index].capture.dynamicRange ?? .sdr },
+                    set: { controller.config.instances[index].capture.dynamicRange = $0 }
+                )) {
+                    Text(CaptureDynamicRangeMode.sdr.displayName).tag(CaptureDynamicRangeMode.sdr)
+                    if ScreenCaptureManager.supportsHDRCapture || controller.config.instances[index].capture.dynamicRange == .hdrPQ {
+                        Text(CaptureDynamicRangeMode.hdrPQ.displayName).tag(CaptureDynamicRangeMode.hdrPQ)
+                    }
+                }
+                Text("HDR 实验模式需要 Apple Silicon / macOS 15+，将 10-bit PQ 画面转换为灯带可用的 SDR；更改后重启采集。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
             }
 

@@ -126,6 +126,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
 /// - 内置带多帧防抖的 `BlackBorderProcessor`
 public final class ImageProcessor: @unchecked Sendable {
     private var bgraScratch: [UInt8] = []
+    private var hdrBGRAScratch: [UInt8] = []
     private var rgbScratch: [UInt8] = []
     private var cropScratch: [UInt8] = []
     private let borderProcessor = BlackBorderProcessor()
@@ -378,6 +379,18 @@ public final class ImageProcessor: @unchecked Sendable {
         let dstW = max(16, min(640, config.targetWidth))
         let dstH = max(9, min(360, config.targetHeight))
 
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked {
+            guard HDRToneMapper.convertToBGRA(baseAddress: baseAddress, width: srcWidth,
+                    height: srcHeight, bytesPerRow: bytesPerRow, into: &hdrBGRAScratch) else { return nil }
+            // Read a local immutable snapshot, allowing processBGRA to mutate its other scratch buffers.
+            let mapped = hdrBGRAScratch
+            return mapped.withUnsafeBytes { raw in
+                guard let address = raw.baseAddress else { return nil }
+                return processBGRA(baseAddress: address, srcWidth: srcWidth, srcHeight: srcHeight,
+                    srcBytesPerRow: srcWidth * 4, dstWidth: dstW, dstHeight: dstH, blackBorder: config.blackBorder)
+            }
+        }
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
         return processBGRA(
             baseAddress: baseAddress,
             srcWidth: srcWidth,

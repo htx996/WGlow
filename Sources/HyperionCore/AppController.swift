@@ -20,6 +20,7 @@ public struct InstanceRuntimeState: Equatable, Sendable {
 
 private struct StreamSignature: Hashable {
     let displayID: UInt32
+    let dynamicRange: CaptureDynamicRangeMode
     let targetWidth: Int
     let targetHeight: Int
     let maxFPS: Int
@@ -38,6 +39,7 @@ private struct StreamSignature: Hashable {
 
     init(config: CaptureConfig, resolvedDisplayID: UInt32) {
         self.displayID = resolvedDisplayID
+        self.dynamicRange = config.dynamicRange ?? .sdr
         self.targetWidth = config.targetWidth
         self.targetHeight = config.targetHeight
         self.maxFPS = config.maxFPS
@@ -70,6 +72,7 @@ private final class SharedStreamGroup: @unchecked Sendable {
     private var lastResolutionWidth: Int = 0
     private var lastResolutionHeight: Int = 0
     private var cachedResolutionString: String = "-"
+    private var lastHDR = false
 
     init(signature: StreamSignature, captureConfig: CaptureConfig) {
         self.signature = signature
@@ -78,11 +81,12 @@ private final class SharedStreamGroup: @unchecked Sendable {
         self.imageProcessor = ImageProcessor()
     }
 
-    func resolutionString(width: Int, height: Int) -> String {
-        if width != lastResolutionWidth || height != lastResolutionHeight {
+    func resolutionString(width: Int, height: Int, hdr: Bool = false) -> String {
+        if width != lastResolutionWidth || height != lastResolutionHeight || hdr != lastHDR {
             lastResolutionWidth = width
             lastResolutionHeight = height
-            cachedResolutionString = "\(width)×\(height)"
+            lastHDR = hdr
+            cachedResolutionString = "\(width)×\(height)" + (hdr ? " HDR→SDR" : "")
         }
         return cachedResolutionString
     }
@@ -765,6 +769,13 @@ public final class AppController: ObservableObject {
             return
         }
 
+        if enabledInstances.contains(where: { $0.capture.dynamicRange == .hdrPQ }),
+           !ScreenCaptureManager.supportsHDRCapture {
+            globalError = ScreenCaptureError.unsupportedHDR.localizedDescription
+            captureRequested = false
+            return
+        }
+
         hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
         guard hasPermission else {
             globalError = ScreenCaptureError.permissionDenied.localizedDescription
@@ -907,7 +918,12 @@ public final class AppController: ObservableObject {
             group.captureManager.onError = { [weak self, weak group] error in
                 Task { @MainActor in
                     guard let self, let group, self.streamGroups[group.signature] === group else { return }
-                    self.scheduleCaptureRecovery(reason: error.localizedDescription)
+                    if let captureError = error as? ScreenCaptureError, case .unexpectedFrameFormat = captureError {
+                        self.globalError = captureError.localizedDescription
+                        await self.stopCapture()
+                    } else {
+                        self.scheduleCaptureRecovery(reason: error.localizedDescription)
+                    }
                 }
             }
             group.captureManager.onDisplaysChanged = { [weak self, weak group] in
@@ -1029,8 +1045,9 @@ public final class AppController: ObservableObject {
     }
 
     private func handleFrame(pixelBuffer: CVPixelBuffer, group: SharedStreamGroup, memberIDs: [UUID]) {
-        if !group.needsFullRGB {
-            // 纯 WLED 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
+        let hdr = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
+        if !group.needsFullRGB && !hdr {
+            // 纯 WLED SDR 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
             guard width > 0, height > 0 else { return }
@@ -1071,7 +1088,7 @@ public final class AppController: ObservableObject {
             return
         }
 
-        let res = group.resolutionString(width: frame.width, height: frame.height)
+        let res = group.resolutionString(width: frame.width, height: frame.height, hdr: hdr)
         statsLock.withLock {
             capturedCountWindow += 1
             for id in memberIDs {

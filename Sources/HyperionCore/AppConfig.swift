@@ -320,7 +320,15 @@ public struct BlackBorderConfig: Codable, Equatable, Sendable {
     }
 }
 
+public enum CaptureDynamicRangeMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case sdr, hdrPQ
+    public var id: String { rawValue }
+    public var displayName: String { self == .hdrPQ ? "HDR 10-bit PQ → SDR（实验）" : "SDR（兼容模式）" }
+}
+
 public struct CaptureConfig: Codable, Equatable, Sendable {
+    /// 旧配置缺省使用 SDR；HDR 需主动开启。
+    public var dynamicRange: CaptureDynamicRangeMode?
     /// nil 表示默认主显示器
     public var displayID: UInt32?
     public var targetWidth: Int
@@ -337,8 +345,10 @@ public struct CaptureConfig: Codable, Equatable, Sendable {
         maxFPS: Int = 25,
         showsCursor: Bool = false,
         crop: CropInsets = CropInsets(),
-        blackBorder: BlackBorderConfig = BlackBorderConfig()
+        blackBorder: BlackBorderConfig = BlackBorderConfig(),
+        dynamicRange: CaptureDynamicRangeMode? = nil
     ) {
+        self.dynamicRange = dynamicRange
         self.displayID = displayID
         self.targetWidth = targetWidth
         self.targetHeight = targetHeight
