@@ -895,6 +895,14 @@ public final class WLEDDirectClient: @unchecked Sendable {
         }
     }
 
+    /// Wait until pending frames have been dropped before an HTTP override.
+    func setPausedAndWait(_ paused: Bool) async {
+        setPaused(paused)
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
     /// 向 WLED 发送起点灯珠定位图样：#0 红、#1 绿、#2 蓝、最后一颗黄，其余微弱暗蓝（方便肉眼确认物理起点与走向）。
     public static func buildStartLocatorPattern(totalLEDs: Int) -> [UInt8] {
         guard totalLEDs > 0 else { return [] }

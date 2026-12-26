@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="WGlow"
-VERSION="0.1.1"
+VERSION="0.1.2"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
@@ -18,7 +18,18 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
     "$ROOT_DIR/scripts/build_app.sh" "$@"
 fi
 
-if [[ ! -f "$BG_PNG" ]]; then
+# Finder targets volumes by name. Never detach or style an already mounted installer.
+if [[ -d "$MOUNT_DIR" || "${WGLOW_SIMPLE_DMG:-0}" == "1" ]]; then
+    staging="$(mktemp -d "$DIST_DIR/installer.XXXXXX")"
+    trap 'rm -rf "$staging"' EXIT
+    ditto "$APP_BUNDLE" "$staging/$APP_NAME.app"
+    ln -s /Applications "$staging/Applications"
+    hdiutil create -volname "$APP_NAME" -srcfolder "$staging" -format UDZO -imagekey zlib-level=9 -ov "$DMG_PATH"
+    hdiutil verify "$DMG_PATH"
+    exit 0
+fi
+
+if [[ ! -f "$BG_PNG" || "$ROOT_DIR/scripts/generate_dmg_bg.swift" -nt "$BG_PNG" ]]; then
     swift "$ROOT_DIR/scripts/generate_dmg_bg.swift" "$BG_PNG"
 fi
 
@@ -36,11 +47,6 @@ hdiutil create \
     -ov \
     -format UDRW \
     "$TEMP_DMG"
-
-# Ensure no stale volume with the same name is mounted
-if [[ -d "$MOUNT_DIR" ]]; then
-    hdiutil detach "$MOUNT_DIR" -force || true
-fi
 
 echo "==> Mounting temporary DMG to configure Finder wizard layout..."
 hdiutil attach "$TEMP_DMG" -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR"

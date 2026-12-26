@@ -148,7 +148,7 @@ struct MenuBarView: View {
             }
 
             if state.isPausedForOverride {
-                Text("特效覆盖中")
+                Text("屏幕同步已暂停")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }

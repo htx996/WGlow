@@ -281,6 +281,24 @@ struct SettingsView: View {
                 }
             }
 
+            if controller.recoveringWLED || !controller.pendingWLEDRecovery.isEmpty {
+                Section("WLED 接管恢复") {
+                    Text("仅恢复同步参数，保留当前电源、亮度和颜色。若已更换设备，可移除本机记录。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(controller.pendingWLEDRecovery.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
+                        HStack {
+                            Text(controller.pendingWLEDRecovery[id] ?? "").font(.caption)
+                            Spacer()
+                            Button("移除记录", role: .destructive) { controller.discardWLEDRecovery(id: id) }
+                        }
+                    }
+                    Button(controller.recoveringWLED ? "正在检查设备…" : "重试恢复") {
+                        Task { await controller.retryWLEDRecovery() }
+                    }
+                }
+                .disabled(controller.recoveringWLED)
+            }
+
             Section("电源管理") {
                 Toggle("启动 App 时自动开启流光溢彩", isOn: $controller.config.autoStartCaptureOnLaunch)
                 Picker("停止同步时", selection: $controller.config.powerPolicy.onStop) {

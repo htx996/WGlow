@@ -329,10 +329,106 @@ public final class AppController: ObservableObject {
     private var lastPushedWLEDParams: [UUID: PushedWLEDParams] = [:]
     // 原设备地址与状态随接管记录保存，删除/改 IP 后仍能释放旧设备。
     private struct WLEDLease: Sendable {
+        var record: WLEDRecoveryRecord
         let server: WLEDServerConfig
-        let original: WLEDRealtimeState
-        var pendingReleasePower: WLEDReleasePower? = nil
+        var original: WLEDRealtimeState { record.original }
+        var pendingReleasePower: WLEDReleasePower?
+        var localIP: String?
+        var yielded = false
+        var resumeOnPower = false
+
+        func release(using client: WLEDJSONClient, power: WLEDReleasePower) async throws {
+            if yielded {
+                try await record.recover(read: { try await client.readRealtimeState(config: server) },
+                                         write: { try await client.setState($0, config: server) })
+                return
+            }
+            let current = try await client.readRealtimeState(config: server)
+            let payload = try record.restoration(current: current, power: power, localIP: localIP)
+            try await client.setState(payload, config: server)
+        }
     }
+
+    private var journal: WLEDRecoveryStore?
+    @Published public private(set) var pendingWLEDRecovery: [UUID: String] = [:]
+    @Published public private(set) var recoveringWLED = false
+    private var manualWrites: [UUID: Task<Void, Never>] = [:]
+    private var manualSequence: [UUID: UInt64] = [:]
+    private var pausedBeforeLocator = false
+    private var nextWLEDCheck: TimeInterval = 0
+    private var checkingWLED: Set<UUID> = []
+
+    private func openJournal() throws -> WLEDRecoveryStore {
+        if let journal { return journal }
+        let store = try WLEDRecoveryStore()
+        journal = store
+        return store
+    }
+
+    private func deferRecovery(id: UUID, reason: String) {
+        guard let lease = wledLeases.removeValue(forKey: id) else { return }
+        pendingWLEDRecovery[id] = "\(lease.server.host) · \(reason)"
+    }
+
+    public func discardWLEDRecovery(id: UUID) {
+        guard !recoveringWLED, pendingWLEDRecovery[id] != nil, wledLeases[id] == nil else { return }
+        do {
+            try openJournal().save(nil, for: id)
+            pendingWLEDRecovery[id] = nil
+        } catch { globalError = error.localizedDescription }
+    }
+
+    public func retryWLEDRecovery() async {
+        guard lifecycleTask == nil, manualWrites.isEmpty, !isShuttingDown else { return }
+        let generation = lifecycleGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.restoreInterruptedSessions()
+        }
+        lifecycleTask = task
+        await task.value
+        if generation == lifecycleGeneration { lifecycleTask = nil }
+    }
+
+    private func restoreInterruptedSessions() async {
+        let store: WLEDRecoveryStore
+        do { store = try openJournal() }
+        catch { globalError = error.localizedDescription; return }
+        let pending = store.records.filter { wledLeases[$0.key] == nil }
+        guard !pending.isEmpty else { return }
+        recoveringWLED = true
+        defer { recoveringWLED = false }
+        await withTaskGroup(of: (UUID, String?).self) { tasks in
+            for (id, record) in pending {
+                tasks.addTask { [wledJSONClient] in
+                    for attempt in 0...1 {
+                        do {
+                            try await record.recover(
+                                read: { try await wledJSONClient.readRealtimeState(config: record.server) },
+                                write: { try await wledJSONClient.setState($0, config: record.server) }
+                            )
+                            return (id, nil)
+                        } catch WLEDRecoveryError.active where attempt == 0 {
+                            // Allow a recently interrupted DDP sender to expire naturally.
+                            try? await Task.sleep(nanoseconds: 2_600_000_000)
+                        } catch { return (id, error.localizedDescription) }
+                    }
+                    return (id, WLEDRecoveryError.active.localizedDescription)
+                }
+            }
+            for await (id, error) in tasks {
+                if let error {
+                    pendingWLEDRecovery[id] = "\(pending[id]?.host ?? "WLED") · \(error)"
+                } else {
+                    do {
+                        try store.save(nil, for: id)
+                        pendingWLEDRecovery[id] = nil
+                    } catch { pendingWLEDRecovery[id] = error.localizedDescription }
+                }
+            }
+        }
+    }
+
     private var wledLeases: [UUID: WLEDLease] = [:]
     private var lifecycleTask: Task<Void, Never>?
     private var captureRequested = false
@@ -373,11 +469,15 @@ public final class AppController: ObservableObject {
 
     /// 由 AppDelegate 在回调绑定完成后调用，确保启动自动运行及权限弹窗顺序正确。
     public func handleAppLaunched() {
+        let generation = lifecycleGeneration
         Task { [weak self] in
             guard let self else { return }
             await self.refreshDisplays()
+            guard self.lifecycleGeneration == generation else { return }
             if self.config.autoStartCaptureOnLaunch {
                 await self.startCapture()
+            } else {
+                await self.retryWLEDRecovery()
             }
         }
     }
@@ -783,8 +883,10 @@ public final class AppController: ObservableObject {
         recoveryTask = nil
         if !automatic { recoveryDelay = 1 }
         let previous = lifecycleTask
+        let writes = Array(manualWrites.values)
         let task = Task { @MainActor [weak self] in
             await previous?.value
+            for write in writes { await write.value }
             guard let self, self.lifecycleGeneration == generation else { return }
             await self.stopCaptureInternal(power: releasePower, generation: generation, explicitStop: !running)
             guard self.lifecycleGeneration == generation, running, !self.isShuttingDown else { return }
@@ -804,6 +906,8 @@ public final class AppController: ObservableObject {
 
     private func startCaptureInternal(generation: UInt64, takeover: (id: UUID, server: WLEDServerConfig)?) async {
         if wledLeases.isEmpty { globalError = nil }
+        await restoreInterruptedSessions()
+        guard lifecycleGeneration == generation else { return }
         do { try config.validate() } catch {
             globalError = error.localizedDescription
             captureRequested = false
@@ -858,11 +962,16 @@ public final class AppController: ObservableObject {
                     lease.server.host.caseInsensitiveCompare(inst.wled.host) == .orderedSame &&
                     lease.server.httpPort == inst.wled.httpPort
                 }
-                if unresolved {
+                if unresolved || wledLeases[inst.id] != nil {
                     updateRuntime(id: inst.id) { $0.lastError = "旧 WLED 状态尚未恢复，请检查设备网络。" }
                     continue
                 }
                 do {
+                    let store = try openJournal()
+                    guard store.records[inst.id] == nil, !store.records.values.contains(where: { $0.matches(inst.wled) }) else {
+                        updateRuntime(id: inst.id) { $0.lastError = "上次接管尚未恢复，请在电源管理中处理。" }
+                        continue
+                    }
                     let explicitlyAuthorized = takeover?.id == inst.id && takeover?.server == inst.wled
                     let original = try await wledJSONClient.prepareRealtimeSnapshot(
                         config: inst.wled, allowTakeover: explicitlyAuthorized,
@@ -874,8 +983,14 @@ public final class AppController: ObservableObject {
                         }
                     )
                     guard lifecycleGeneration == generation else { return }
-                    wledLeases[inst.id] = WLEDLease(server: inst.wled, original: original)
-                    try await wledJSONClient.resumeLiveStream(config: inst.wled, disableUDPSync: original.udpSync != nil)
+                    let record = WLEDRecoveryRecord(server: inst.wled, original: original)
+                    if let mac = original.deviceID, store.records.values.contains(where: { $0.original.deviceID == mac }) {
+                        throw WLEDRecoveryError.busy
+                    }
+                    try store.save(record, for: inst.id)
+                    wledLeases[inst.id] = WLEDLease(record: record, server: inst.wled)
+                    try await wledJSONClient.resumeLiveStream(config: inst.wled, disableUDPSync: original.udpSync != nil,
+                                                             disableGroups: original.udpSync?.receiveGroups != nil)
                     guard lifecycleGeneration == generation else { return }
                 } catch {
                     guard lifecycleGeneration == generation else { return }
@@ -1057,6 +1172,7 @@ public final class AppController: ObservableObject {
         guard lifecycleGeneration == generation else { return }
         var foreignSources = Set<UUID>()
         for (id, error, foreign) in confirmations {
+            wledLeases[id]?.localIP = runners[id]?.wledClient?.sentFrameEvidence()?.localSourceIP
             if let error {
                 failedIDs.append(id)
                 if foreign { foreignSources.insert(id) }
@@ -1073,15 +1189,7 @@ public final class AppController: ObservableObject {
             guard lifecycleGeneration == generation else { return }
             if let runner = runners.removeValue(forKey: id) { await runner.stopAndWait() }
             if foreignSources.contains(id) {
-                // A different stream appeared during acquisition; do not clear its live mode
-                // or change its power state. Restore only the UDP notification flags we changed.
-                if let lease = wledLeases.removeValue(forKey: id), let sync = lease.original.udpSync {
-                    do {
-                        try await wledJSONClient.setState(["udpn": ["send": sync.send, "recv": sync.recv]], config: lease.server)
-                    } catch {
-                        updateRuntime(id: id) { $0.lastError = "其他实时源已接管；UDP 同步恢复失败：\(error.localizedDescription)" }
-                    }
-                }
+                deferRecovery(id: id, reason: WLEDRecoveryError.active.localizedDescription)
             } else {
                 await releaseWLEDLease(id: id)
             }
@@ -1136,14 +1244,19 @@ public final class AppController: ObservableObject {
 
     private func finishWLEDRelease(id: UUID, issuedPower: WLEDReleasePower, generation: UInt64) {
         guard var lease = wledLeases[id] else { return }
-        if issuedPower.requiresCorrection(to: requestedReleasePower, previous: lease.original.isOn,
+        if !lease.yielded && issuedPower.requiresCorrection(to: requestedReleasePower, previous: lease.original.isOn,
                                           newerStop: lifecycleGeneration != generation && !captureRequested) {
             // An explicit stop/sleep/quit arrived while an older HTTP release was in flight.
             // The queued lifecycle request must still apply its final power state to this device.
             lease.pendingReleasePower = requestedReleasePower
             wledLeases[id] = lease
         } else {
-            wledLeases.removeValue(forKey: id)
+            do {
+                try openJournal().save(nil, for: id)
+                wledLeases.removeValue(forKey: id)
+            } catch {
+                deferRecovery(id: id, reason: error.localizedDescription)
+            }
         }
     }
 
@@ -1154,8 +1267,10 @@ public final class AppController: ObservableObject {
         lease.pendingReleasePower = finalPower
         wledLeases[id] = lease
         do {
-            try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server, power: finalPower)
+            try await lease.release(using: wledJSONClient, power: finalPower)
             finishWLEDRelease(id: id, issuedPower: finalPower, generation: generation)
+        } catch let conflict as WLEDRecoveryError {
+            deferRecovery(id: id, reason: conflict.localizedDescription)
         } catch {
             updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error.localizedDescription)" }
             globalError = "WLED \(lease.server.host) 状态恢复失败；再次停止或启动时将重试。"
@@ -1164,6 +1279,9 @@ public final class AppController: ObservableObject {
 
     private func stopCaptureInternal(power: WLEDReleasePower, generation: UInt64, explicitStop: Bool) async {
         stopStartLEDLocator()
+        for (id, runner) in runners {
+            if let ip = runner.wledClient?.sentFrameEvidence()?.localSourceIP { wledLeases[id]?.localIP = ip }
+        }
         let existingGroups = Array(streamGroups.values)
         let existingRunners = Array(runners.values)
         streamGroups.removeAll()
@@ -1181,30 +1299,15 @@ public final class AppController: ObservableObject {
                 wledLeases[id]?.pendingReleasePower = power
             }
         }
-        let leases = wledLeases
-        let failures = await withTaskGroup(of: (UUID, String?).self, returning: [(UUID, String?)].self) { group in
-            for (id, lease) in leases {
-                group.addTask { [wledJSONClient] in
-                    do {
-                        try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server,
-                                                                  power: lease.pendingReleasePower ?? power)
-                        return (id, nil)
-                    } catch { return (id, error.localizedDescription) }
+        await withTaskGroup(of: Void.self) { group in
+            for id in Array(wledLeases.keys) {
+                group.addTask { @MainActor [weak self] in
+                    await self?.releaseWLEDLease(id: id, power: power)
                 }
-            }
-            var results = [(UUID, String?)]()
-            for await result in group { results.append(result) }
-            return results
-        }
-        for (id, error) in failures {
-            if let error {
-                updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error)" }
-                globalError = "部分 WLED 状态恢复失败；再次停止或启动时将重试。"
-            } else if let lease = leases[id] {
-                finishWLEDRelease(id: id, issuedPower: lease.pendingReleasePower ?? power, generation: generation)
             }
         }
         for id in runtimeStates.keys {
+            runtimeStates[id]?.isPausedForOverride = false
             runtimeStates[id]?.sentFPS = 0
             runtimeStates[id]?.status = .disconnected
         }
@@ -1315,7 +1418,40 @@ public final class AppController: ObservableObject {
         }
     }
 
+    /// Lightweight status poll on the existing timer. Ignore old replies after
+    /// manual input, reconfiguration or sleep, and never react to a timeout.
+    private func checkWLEDOwnership() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard isCapturing, lifecycleTask == nil, captureRequested, now >= nextWLEDCheck else { return }
+        nextWLEDCheck = now + 4
+        for (id, lease) in wledLeases {
+            guard let client = runners[id]?.wledClient, manualWrites[id] == nil,
+                  !state(for: id).isPausedForOverride, checkingWLED.insert(id).inserted else { continue }
+            let generation = lifecycleGeneration
+            let revision = manualSequence[id]
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.checkingWLED.remove(id) }
+                guard let current = try? await self.wledJSONClient.readRealtimeState(config: lease.server, compact: true),
+                      self.lifecycleGeneration == generation, self.lifecycleTask == nil,
+                      self.runners[id]?.wledClient === client, self.manualSequence[id] == revision,
+                      self.manualWrites[id] == nil, !self.state(for: id).isPausedForOverride,
+                      let reason = lease.record.interruption(current, localIP: client.sentFrameEvidence()?.localSourceIP ?? lease.localIP)
+                else { return }
+                client.setPaused(true)
+                self.wledLeases[id]?.yielded = true
+                self.wledLeases[id]?.resumeOnPower = !current.isOn
+                self.updateRuntime(id: id) {
+                    $0.isPausedForOverride = true
+                    $0.lastError = reason
+                }
+                await self.refreshDeviceInfo(for: id)
+            }
+        }
+    }
+
     private func tickStatsTimer() {
+        checkWLEDOwnership()
         guard isUIVisible else {
             statsLock.withLock {
                 capturedCountWindow = 0
@@ -1492,7 +1628,7 @@ public final class AppController: ObservableObject {
                 let info = try await wledJSONClient.fetchDeviceInfo(config: inst.wled)
                 updateRuntime(id: id) {
                     $0.wledInfo = info
-                    if !$0.needsWLEDLiveTakeover { $0.lastError = nil }
+                    if !$0.needsWLEDLiveTakeover && wledLeases[id]?.yielded != true { $0.lastError = nil }
                 }
             } catch {
                 updateRuntime(id: id) {
@@ -1517,49 +1653,144 @@ public final class AppController: ObservableObject {
         }
     }
 
-    public func setWLEDPower(id: UUID, on: Bool) async {
-        guard let inst = config.instances.first(where: { $0.id == id }), inst.backendKind == .wled else { return }
+    private enum ManualCommand {
+        case power(Bool), brightness(Int), effect(Int), color(Int, Int, Int), resume
+    }
+
+    /// Each device has an independent queue. Lifecycle changes invalidate queued
+    /// work and drain the in-flight request before releasing the device.
+    private func controlWLED(id: UUID, command: ManualCommand) async {
+        guard lifecycleTask == nil, !isShuttingDown, isReadyToStart, locatingInstanceID != id,
+              let inst = config.instances.first(where: { $0.id == id && $0.backendKind == .wled }) else { return }
+        let generation = lifecycleGeneration
+        manualSequence[id, default: 0] &+= 1
+        let sequence = manualSequence[id]
+        let previous = manualWrites[id]
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.lifecycleGeneration == generation, !self.isShuttingDown,
+                  self.config.instances.contains(where: { $0.id == id && $0.wled == inst.wled && $0.backendKind == .wled })
+            else { return }
+            if case .brightness = command, self.manualSequence[id] != sequence { return }
+            await self.performWLEDCommand(command, id: id, server: inst.wled, generation: generation)
+        }
+        manualWrites[id] = task
+        await task.value
+        if manualSequence[id] == sequence { manualWrites[id] = nil }
+    }
+
+    private func performWLEDCommand(_ command: ManualCommand, id: UUID, server: WLEDServerConfig,
+                                    generation: UInt64) async {
+        let client = runners[id]?.wledClient
+        let wasPaused = state(for: id).isPausedForOverride
+        var pausedHere = false
+        var resuming = false
+        func checkCurrent() throws {
+            guard generation == lifecycleGeneration, !isShuttingDown,
+                  config.instances.contains(where: { $0.id == id && $0.wled == server && $0.backendKind == .wled })
+            else { throw CancellationError() }
+        }
         do {
-            try await wledJSONClient.setPower(on: on, config: inst.wled)
-            await refreshDeviceInfo(for: id)
+            let store = try openJournal()
+            let lease = wledLeases[id]
+            guard lease?.pendingReleasePower == nil,
+                  lease?.record.matches(server) ?? (store.records[id] == nil && !store.records.values.contains { $0.matches(server) })
+            else { throw WLEDRecoveryError.busy }
+            if let lease {
+                let current = try await wledJSONClient.readRealtimeState(config: server)
+                try checkCurrent()
+                try lease.record.verifyIdentity(current, requireID: false)
+                try lease.record.verifySource(current, allowDDP: true,
+                                              localIP: client?.sentFrameEvidence()?.localSourceIP ?? lease.localIP)
+            }
+            let action: ManualCommand
+            if case .power(true) = command, lease?.resumeOnPower == true {
+                action = .resume
+            } else {
+                action = command
+            }
+            switch action {
+            case .resume:
+                guard let client, let lease, isReadyToStart else {
+                    updateRuntime(id: id) { $0.lastError = "请先开启屏幕同步。" }
+                    return
+                }
+                guard wasPaused else { return }
+                try await wledJSONClient.resumeLiveStream(config: server, disableUDPSync: false)
+                try checkCurrent()
+                if lease.record.usedEffect {
+                    var restored = lease.record
+                    restored.usedEffect = false
+                    try store.save(restored, for: id)
+                    wledLeases[id]?.record = restored
+                }
+                resuming = true
+                await client.setPausedAndWait(false)
+                try await wledJSONClient.confirmDDPAndEnablePower(config: server, sentFrame: { client.sentFrameEvidence() },
+                    checkCurrent: {
+                        try checkCurrent()
+                        guard self.isReadyToStart, self.runners[id]?.wledClient === client else { throw CancellationError() }
+                    })
+                wledLeases[id]?.localIP = client.sentFrameEvidence()?.localSourceIP ?? lease.localIP
+                wledLeases[id]?.resumeOnPower = false
+                updateRuntime(id: id) { $0.isPausedForOverride = false }
+            case .power(false), .effect, .color:
+                if let client, !wasPaused {
+                    pausedHere = true
+                    await client.setPausedAndWait(true)
+                    try checkCurrent()
+                }
+                if case .power(false) = command {
+                    if client != nil {
+                        try await wledJSONClient.setState(["live": false, "on": false, "tt": 0], config: server)
+                        wledLeases[id]?.resumeOnPower = lease?.record.usedEffect == false
+                    } else {
+                        try await wledJSONClient.setPower(on: false, config: server)
+                    }
+                } else {
+                    if var active = lease, !active.record.usedEffect {
+                        active.record.usedEffect = true
+                        try store.save(active.record, for: id)
+                        wledLeases[id] = active
+                    }
+                    if case .effect(let effect) = command {
+                        try await wledJSONClient.triggerEffect(effectID: effect, config: server, override: client != nil)
+                    } else if case let .color(r, g, b) = command {
+                        try await wledJSONClient.setSolidColor(r: r, g: g, b: b, config: server, override: client != nil)
+                    }
+                    wledLeases[id]?.resumeOnPower = false
+                }
+                updateRuntime(id: id) { $0.isPausedForOverride = client != nil }
+            case .power(true):
+                try await wledJSONClient.setPower(on: true, config: server)
+            case .brightness(let brightness):
+                try await wledJSONClient.setBrightness(brightness, config: server)
+            }
+            wledLeases[id]?.yielded = false
+            if generation == lifecycleGeneration { await refreshDeviceInfo(for: id) }
         } catch {
+            if resuming { await client?.setPausedAndWait(true) }
+            if pausedHere && generation == lifecycleGeneration { client?.setPaused(false) }
             updateRuntime(id: id) { $0.lastError = error.localizedDescription }
         }
+    }
+
+    public func setWLEDPower(id: UUID, on: Bool) async {
+        await controlWLED(id: id, command: .power(on))
     }
 
     public func setWLEDBrightness(id: UUID, brightness: Int) async {
-        guard let inst = config.instances.first(where: { $0.id == id }), inst.backendKind == .wled else { return }
-        do {
-            try await wledJSONClient.setBrightness(brightness, config: inst.wled)
-            await refreshDeviceInfo(for: id)
-        } catch {
-            updateRuntime(id: id) { $0.lastError = error.localizedDescription }
-        }
+        await controlWLED(id: id, command: .brightness(brightness))
     }
 
     public func triggerWLEDEffect(id: UUID, effectID: Int) async {
-        guard let inst = config.instances.first(where: { $0.id == id }), inst.backendKind == .wled else { return }
-        runners[id]?.wledClient?.setPaused(true)
-        updateRuntime(id: id) { $0.isPausedForOverride = true }
-        do {
-            try await wledJSONClient.triggerEffect(effectID: effectID, config: inst.wled)
-            await refreshDeviceInfo(for: id)
-        } catch {
-            updateRuntime(id: id) { $0.lastError = error.localizedDescription }
-        }
+        await controlWLED(id: id, command: .effect(effectID))
     }
 
     public func setSolidColor(id: UUID, r: Int, g: Int, b: Int) async {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
-            runners[id]?.wledClient?.setPaused(true)
-            updateRuntime(id: id) { $0.isPausedForOverride = true }
-            do {
-                try await wledJSONClient.setSolidColor(r: r, g: g, b: b, config: inst.wled)
-                await refreshDeviceInfo(for: id)
-            } catch {
-                updateRuntime(id: id) { $0.lastError = error.localizedDescription }
-            }
+            await controlWLED(id: id, command: .color(r, g, b))
         } else {
             do {
                 try await hyperionJSONRPCClient.setColor(
@@ -1576,21 +1807,7 @@ public final class AppController: ObservableObject {
     public func resumeLiveStream(id: UUID) async {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
-            guard let lease = wledLeases[id], let client = runners[id]?.wledClient else {
-                updateRuntime(id: id) {
-                    if !$0.needsWLEDLiveTakeover { $0.lastError = "请先开启屏幕同步。" }
-                }
-                return
-            }
-            do {
-                try await wledJSONClient.resumeLiveStream(config: lease.server, disableUDPSync: lease.original.udpSync != nil)
-            } catch {
-                updateRuntime(id: id) { $0.lastError = error.localizedDescription }
-                return
-            }
-            guard runners[id]?.wledClient === client else { return }
-            client.setPaused(false)
-            updateRuntime(id: id) { $0.isPausedForOverride = false }
+            await controlWLED(id: id, command: .resume)
         } else {
             do {
                 try await hyperionJSONRPCClient.clearPriority(inst.hyperion.priority, config: inst.hyperion)
@@ -1662,12 +1879,15 @@ public final class AppController: ObservableObject {
     }
 
     private func startLocator(for id: UUID, mode: LEDLocatorMode) {
+        guard lifecycleTask == nil, manualWrites[id] == nil, !isShuttingDown,
+              pendingWLEDRecovery[id] == nil, wledLeases[id]?.yielded != true else { return }
         if let prevID = locatingInstanceID, prevID != id {
             stopStartLEDLocator()
         }
         locatorTimer?.invalidate()
         locatorTimer = nil
         guard let inst = config.instances.first(where: { $0.id == id }), inst.backendKind == .wled else { return }
+        if locatingInstanceID == nil { pausedBeforeLocator = state(for: id).isPausedForOverride }
         locatingInstanceID = id
         locatorMode = mode
         locatorPulseOn = true
@@ -1804,8 +2024,9 @@ public final class AppController: ObservableObject {
         cornerWizardError = nil
         if let id = locatingInstanceID {
             locatingInstanceID = nil
-            runners[id]?.wledClient?.setPaused(false)
-            updateRuntime(id: id) { $0.isPausedForOverride = false }
+            if !pausedBeforeLocator { runners[id]?.wledClient?.setPaused(false) }
+            updateRuntime(id: id) { $0.isPausedForOverride = pausedBeforeLocator }
+            pausedBeforeLocator = false
         }
     }
 }

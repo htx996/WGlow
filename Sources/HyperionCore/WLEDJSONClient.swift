@@ -1,26 +1,38 @@
 import Foundation
 
-public struct WLEDUDPSyncState: Equatable, Sendable {
+public struct WLEDUDPSyncState: Equatable, Sendable, Codable {
     public let send: Bool
     public let recv: Bool
 
-    public init(send: Bool, recv: Bool) {
+    public let receiveGroups: UInt8?
+
+    var payload: [String: Any] {
+        var fields: [String: Any] = ["send": send, "recv": recv]
+        if let receiveGroups { fields["rgrp"] = Int(receiveGroups) }
+        return fields
+    }
+
+    public init(send: Bool, recv: Bool, receiveGroups: UInt8? = nil) {
+        self.receiveGroups = receiveGroups
         self.send = send
         self.recv = recv
     }
 }
 
 /// 原始接管状态；仅恢复 WGlow 改动的字段，不覆盖其他设备设置。
-public struct WLEDRealtimeState: Equatable, Sendable {
+public struct WLEDRealtimeState: Equatable, Sendable, Codable {
     public let isOn: Bool
     public let liveOverride: Int?
     public let udpSync: WLEDUDPSyncState?
     public let wasLive: Bool
     public let liveMode: String?
     public let liveSourceIP: String?
+    public let deviceID: String?
 
     public init(isOn: Bool, liveOverride: Int?, udpSync: WLEDUDPSyncState?, wasLive: Bool,
-                liveMode: String? = nil, liveSourceIP: String? = nil) {
+                liveMode: String? = nil, liveSourceIP: String? = nil, deviceID: String? = nil) {
+        let mac = deviceID?.lowercased().filter { $0 != ":" && $0 != "-" } ?? ""
+        self.deviceID = mac.count == 12 && mac.allSatisfy(\.isHexDigit) && mac != "000000000000" ? mac : nil
         self.isOn = isOn
         self.liveOverride = liveOverride
         self.udpSync = udpSync
@@ -131,8 +143,8 @@ public final class WLEDJSONClient: @unchecked Sendable {
     }
 
     /// 只读取接管需要的字段，避免在缺失状态时猜测并覆盖灯带。
-    public func readRealtimeState(config: WLEDServerConfig) async throws -> WLEDRealtimeState {
-        guard let url = config.baseHTTPURL?.appendingPathComponent("json") else { throw WLEDJSONError.invalidURL }
+    public func readRealtimeState(config: WLEDServerConfig, compact: Bool = false) async throws -> WLEDRealtimeState {
+        guard let url = config.baseHTTPURL?.appendingPathComponent(compact ? "json/si" : "json") else { throw WLEDJSONError.invalidURL }
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -150,11 +162,11 @@ public final class WLEDJSONClient: @unchecked Sendable {
         let udpn = state["udpn"] as? [String: Any]
         let sync: WLEDUDPSyncState?
         if let send = udpn?["send"] as? Bool, let recv = udpn?["recv"] as? Bool {
-            sync = WLEDUDPSyncState(send: send, recv: recv)
+            sync = WLEDUDPSyncState(send: send, recv: recv, receiveGroups: udpn?["rgrp"] as? UInt8)
         } else { sync = nil }
         return WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue,
                                  udpSync: sync, wasLive: live, liveMode: info["lm"] as? String,
-                                 liveSourceIP: info["lip"] as? String)
+                                 liveSourceIP: info["lip"] as? String, deviceID: info["mac"] as? String)
     }
 
     /// 只有明确授权的目标才允许退出旧实时模式。清除后短暂观察，避免与持续发帧的控制器争抢。
@@ -201,7 +213,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
     public static func releaseLiveStreamPayload(original: WLEDRealtimeState, power: WLEDReleasePower = .restorePreviousPower) -> [String: Any] {
         var payload: [String: Any] = ["live": false, "on": power.finalPower(previous: original.isOn), "lor": original.liveOverride ?? 0]
         if power == .turnOff { payload["tt"] = 0 }
-        if let sync = original.udpSync { payload["udpn"] = ["send": sync.send, "recv": sync.recv] }
+        if let sync = original.udpSync { payload["udpn"] = sync.payload }
         return payload
     }
 
@@ -223,16 +235,17 @@ public final class WLEDJSONClient: @unchecked Sendable {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw WLEDJSONError.httpError(code)
         }
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (object["success"] as? Bool == false || object["error"] != nil) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["success"] as? Bool == true, object["error"] == nil else {
             throw WLEDJSONError.decodingError("设备拒绝状态修改")
         }
     }
 
     public func setPower(on: Bool, restoreUDPSync: WLEDUDPSyncState? = nil, config: WLEDServerConfig) async throws {
         var payload: [String: Any] = ["on": on]
+        if !on { payload["tt"] = 0 }
         if let udpn = restoreUDPSync {
-            payload["udpn"] = ["send": udpn.send, "recv": udpn.recv]
+            payload["udpn"] = udpn.payload
         }
         try await setState(payload, config: config)
     }
@@ -242,35 +255,37 @@ public final class WLEDJSONClient: @unchecked Sendable {
         try await setState(["on": true, "bri": clamped], config: config)
     }
 
-    public func triggerEffect(effectID: Int, config: WLEDServerConfig) async throws {
-        try await setState([
+    public func triggerEffect(effectID: Int, config: WLEDServerConfig, override: Bool = true) async throws {
+        var payload: [String: Any] = [
             "on": true,
-            "lor": 2, // 临时忽略实时流以便查看内置特效
             "seg": [["id": 0, "fx": effectID]]
-        ], config: config)
+        ]
+        if override { payload["lor"] = 2 }
+        try await setState(payload, config: config)
     }
 
-    public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig) async throws {
-        try await setState([
+    public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig, override: Bool = true) async throws {
+        var payload: [String: Any] = [
             "on": true,
-            "lor": 2,
             "seg": [["id": 0, "fx": 0, "col": [[r, g, b]]]]
-        ], config: config)
+        ]
+        if override { payload["lor"] = 2 }
+        try await setState(payload, config: config)
     }
 
     /// 准备 DDP 接收：既不提前开灯显示旧预设，也不发送无限期 live:true。
-    public static func resumeLiveStreamPayload(disableUDPSync: Bool = true) -> [String: Any] {
+    public static func resumeLiveStreamPayload(disableUDPSync: Bool = true, disableGroups: Bool = false) -> [String: Any] {
         var payload: [String: Any] = ["lor": 0]
         if disableUDPSync {
             // 对齐 hyperion.ng：串流期间临时关闭 UDP 同步收发，避免与 Home Assistant / 其他 WLED 冲突抢占
-            payload["udpn"] = ["send": false, "recv": false]
+            payload["udpn"] = WLEDUDPSyncState(send: false, recv: false, receiveGroups: disableGroups ? 0 : nil).payload
         }
         return payload
     }
 
     /// 恢复接受实时 DDP 流；由 DDP 帧触发实时模式和固件配置的超时。
-    public func resumeLiveStream(config: WLEDServerConfig, disableUDPSync: Bool = true) async throws {
-        try await setState(Self.resumeLiveStreamPayload(disableUDPSync: disableUDPSync), config: config)
+    public func resumeLiveStream(config: WLEDServerConfig, disableUDPSync: Bool = true, disableGroups: Bool = false) async throws {
+        try await setState(Self.resumeLiveStreamPayload(disableUDPSync: disableUDPSync, disableGroups: disableGroups), config: config)
     }
 
     /// Logical power-on is safe only after the device itself reports DDP active.
@@ -354,7 +369,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
         if let udpn = state["udpn"] as? [String: Any] {
             udpSync = WLEDUDPSyncState(
                 send: (udpn["send"] as? Bool) ?? false,
-                recv: (udpn["recv"] as? Bool) ?? false
+                recv: (udpn["recv"] as? Bool) ?? false, receiveGroups: udpn["rgrp"] as? UInt8
             )
         } else {
             udpSync = nil
