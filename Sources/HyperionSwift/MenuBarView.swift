@@ -21,6 +21,11 @@ struct MenuBarView: View {
             if let err = controller.globalError, !err.isEmpty {
                 errorBanner(err)
             }
+            if controller.isWaitingForResume {
+                Text("已暂停 · 等待解锁或实际键鼠操作后恢复")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             instancesSection
 
@@ -51,12 +56,12 @@ struct MenuBarView: View {
             Spacer()
             Button(action: { controller.toggleCapture() }) {
                 Label(
-                    controller.isCapturing ? "停止" : "开始",
-                    systemImage: controller.isCapturing ? "stop.fill" : "play.fill"
+                    (controller.isCapturing || controller.isWaitingForResume) ? "停止" : "开始",
+                    systemImage: (controller.isCapturing || controller.isWaitingForResume) ? "stop.fill" : "play.fill"
                 )
             }
             .buttonStyle(.borderedProminent)
-            .tint(controller.isCapturing ? .red : .accentColor)
+            .tint((controller.isCapturing || controller.isWaitingForResume) ? .red : .accentColor)
         }
     }
 

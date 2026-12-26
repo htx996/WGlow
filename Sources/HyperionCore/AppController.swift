@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import CoreVideo
+import CoreGraphics
 import Network
 
 public struct InstanceRuntimeState: Equatable, Sendable {
@@ -231,10 +232,14 @@ public final class AppController: ObservableObject {
         didSet {
             scheduleConfigSave()
             pushLiveParametersToRunners()
+            if !config.powerPolicy.resumeAfterWake && powerGate.pendingResume {
+                cancelPendingResume()
+            }
         }
     }
 
     @Published public private(set) var isCapturing = false
+    @Published public private(set) var isWaitingForResume = false
     @Published public private(set) var displays: [DisplayInfo] = []
     @Published public private(set) var hasPermission: Bool = ScreenCaptureManager.hasScreenCapturePermission()
     @Published public private(set) var runtimeStates: [UUID: InstanceRuntimeState] = [:]
@@ -326,11 +331,13 @@ public final class AppController: ObservableObject {
     private struct WLEDLease: Sendable {
         let server: WLEDServerConfig
         let original: WLEDRealtimeState
+        var pendingReleasePower: WLEDReleasePower? = nil
     }
     private var wledLeases: [UUID: WLEDLease] = [:]
     private var lifecycleTask: Task<Void, Never>?
     private var captureRequested = false
     private var lifecycleGeneration: UInt64 = 0
+    private var requestedReleasePower: WLEDReleasePower = .turnOff
     private var recoveryTask: Task<Void, Never>?
     private var recoveryDelay: TimeInterval = 1
 
@@ -342,11 +349,9 @@ public final class AppController: ObservableObject {
     private var latestBorderByInstance: [UUID: DetectedBorder] = [:]
 
     private var statsTimer: Timer?
-    private var wasCapturingBeforeSuspend = false
-    private var isScreenLocked = false
-    private var isDisplayAsleep = false
-    private var isSystemAsleep = false
+    private var powerGate = CapturePowerGate()
     private var resumeTask: Task<Void, Never>?
+    private var isShuttingDown = false
 
     public init() {
         self.config = AppConfig.load()
@@ -354,6 +359,11 @@ public final class AppController: ObservableObject {
             self.config.selectedInstanceID = self.config.instances.first?.id
         }
         registerSleepWakeNotifications()
+        // Seed available state on launch; lock notification remains latched until explicit unlock.
+        let session = Self.currentSession()
+        powerGate.observe(.lock(session.locked), input: [])
+        if session.onConsole == false { powerGate.observe(.inactiveSession(true), input: []) }
+        powerGate.observe(.displaySleep(CGDisplayIsAsleep(CGMainDisplayID()) != 0), input: [])
         updateStatsTimerState()
 
         Task { [weak self] in
@@ -435,6 +445,7 @@ public final class AppController: ObservableObject {
         guard let idx = config.instances.firstIndex(where: { $0.id == id }),
               config.instances[idx].isEnabled != enabled else { return }
         config.instances[idx].isEnabled = enabled
+        if !config.instances.contains(where: \.isEnabled) { cancelPendingResume() }
         if !enabled && locatingInstanceID == id { stopStartLEDLocator() }
         if captureRequested {
             Task { [weak self] in
@@ -481,6 +492,7 @@ public final class AppController: ObservableObject {
             nextConfig.selectedInstanceID = nextConfig.instances.first?.id
         }
         config = nextConfig
+        if !config.instances.contains(where: \.isEnabled) { cancelPendingResume() }
 
         if wasCapturing {
             let stillHasEnabled = config.instances.contains(where: \.isEnabled)
@@ -727,23 +739,43 @@ public final class AppController: ObservableObject {
     // MARK: - Capture Lifecycle
 
     public func toggleCapture() {
-        Task { await requestCapture(!captureRequested) }
+        Task {
+            if captureRequested || powerGate.pendingResume { await stopCapture() }
+            else { await startCapture() }
+        }
     }
 
     public func startCapture() async { await requestCapture(true) }
-    public func stopCapture() async { await requestCapture(false) }
+    public func stopCapture() async {
+        cancelPendingResume()
+        await requestCapture(false, power: config.powerPolicy.onStop)
+    }
     public func restartCapture() async { await requestCapture(true) }
 
     /// 用户明确授权一次，仅针对点击时的实例及设备配置。
     public func takeOverWLEDAndStart(id: UUID) async {
-        guard lifecycleTask == nil,
+        guard lifecycleTask == nil, isReadyToStart,
               state(for: id).needsWLEDLiveTakeover,
               let inst = config.instances.first(where: { $0.id == id && $0.isEnabled && $0.backendKind == .wled }) else { return }
         await requestCapture(true, takeover: (id: id, server: inst.wled))
     }
 
     /// 生命周期请求串行化。旧任务若发生 await 重入，不得覆盖新请求。
-    private func requestCapture(_ running: Bool, automatic: Bool = false, takeover: (id: UUID, server: WLEDServerConfig)? = nil) async {
+    private func requestCapture(_ running: Bool, automatic: Bool = false,
+                                takeover: (id: UUID, server: WLEDServerConfig)? = nil,
+                                power: WLEDReleasePower? = nil) async {
+        guard !running || !isShuttingDown else { return }
+        if running && !isReadyToStart {
+            rememberPendingResume()
+            // If state changed during reconfiguration, relinquish any active output now.
+            await requestCapture(false, power: .turnOff)
+            scheduleResumeIfReady()
+            return
+        }
+        if running { cancelPendingResume() }
+        let releasePower = power ?? (running && config.powerPolicy.onStop != .turnOff
+                                    ? .restorePreviousPower : config.powerPolicy.onStop)
+        requestedReleasePower = releasePower
         captureRequested = running
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
@@ -754,8 +786,15 @@ public final class AppController: ObservableObject {
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, self.lifecycleGeneration == generation else { return }
-            await self.stopCaptureInternal()
-            guard self.lifecycleGeneration == generation, running else { return }
+            await self.stopCaptureInternal(power: releasePower, generation: generation, explicitStop: !running)
+            guard self.lifecycleGeneration == generation, running, !self.isShuttingDown else { return }
+            // A sleep or lock may have arrived while releasing the previous devices.
+            guard self.isReadyToStart else {
+                self.captureRequested = false
+                self.rememberPendingResume()
+                self.scheduleResumeIfReady()
+                return
+            }
             await self.startCaptureInternal(generation: generation, takeover: takeover)
         }
         lifecycleTask = task
@@ -1002,7 +1041,7 @@ public final class AppController: ObservableObject {
     }
 
     private func scheduleCaptureRecovery(reason: String) {
-        guard captureRequested, recoveryTask == nil else { return }
+        guard captureRequested, !isShuttingDown, recoveryTask == nil else { return }
         globalError = reason
         // 故障后不要无限期维持旧色；串行停止并恢复接管状态，再退避重启。
         for runner in runners.values { runner.stop() }
@@ -1013,22 +1052,39 @@ public final class AppController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled, self.captureRequested, self.lifecycleGeneration == generation else { return }
             self.recoveryTask = nil
-            await self.requestCapture(true, automatic: true)
+            await self.requestCapture(true, automatic: true, power: self.config.powerPolicy.onStop)
         }
     }
 
-    private func releaseWLEDLease(id: UUID) async {
-        guard let lease = wledLeases[id] else { return }
-        do {
-            try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server)
+    private func finishWLEDRelease(id: UUID, issuedPower: WLEDReleasePower, generation: UInt64) {
+        guard var lease = wledLeases[id] else { return }
+        if issuedPower.requiresCorrection(to: requestedReleasePower, previous: lease.original.isOn,
+                                          newerStop: lifecycleGeneration != generation && !captureRequested) {
+            // An explicit stop/sleep/quit arrived while an older HTTP release was in flight.
+            // The queued lifecycle request must still apply its final power state to this device.
+            lease.pendingReleasePower = requestedReleasePower
+            wledLeases[id] = lease
+        } else {
             wledLeases.removeValue(forKey: id)
+        }
+    }
+
+    private func releaseWLEDLease(id: UUID, power: WLEDReleasePower = .restorePreviousPower) async {
+        guard var lease = wledLeases[id] else { return }
+        let generation = lifecycleGeneration
+        let finalPower = lease.pendingReleasePower ?? power
+        lease.pendingReleasePower = finalPower
+        wledLeases[id] = lease
+        do {
+            try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server, power: finalPower)
+            finishWLEDRelease(id: id, issuedPower: finalPower, generation: generation)
         } catch {
             updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error.localizedDescription)" }
             globalError = "WLED \(lease.server.host) 状态恢复失败；再次停止或启动时将重试。"
         }
     }
 
-    private func stopCaptureInternal() async {
+    private func stopCaptureInternal(power: WLEDReleasePower, generation: UInt64, explicitStop: Bool) async {
         stopStartLEDLocator()
         let existingGroups = Array(streamGroups.values)
         let existingRunners = Array(runners.values)
@@ -1042,12 +1098,18 @@ public final class AppController: ObservableObject {
         for runner in existingRunners { await runner.stopAndWait() }
         for group in existingGroups { await group.captureManager.stop() }
 
+        for id in Array(wledLeases.keys) {
+            if explicitStop || wledLeases[id]?.pendingReleasePower == nil {
+                wledLeases[id]?.pendingReleasePower = power
+            }
+        }
         let leases = wledLeases
         let failures = await withTaskGroup(of: (UUID, String?).self, returning: [(UUID, String?)].self) { group in
             for (id, lease) in leases {
                 group.addTask { [wledJSONClient] in
                     do {
-                        try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server)
+                        try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server,
+                                                                  power: lease.pendingReleasePower ?? power)
                         return (id, nil)
                     } catch { return (id, error.localizedDescription) }
                 }
@@ -1060,7 +1122,9 @@ public final class AppController: ObservableObject {
             if let error {
                 updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error)" }
                 globalError = "部分 WLED 状态恢复失败；再次停止或启动时将重试。"
-            } else { wledLeases.removeValue(forKey: id) }
+            } else if let lease = leases[id] {
+                finishWLEDRelease(id: id, issuedPower: lease.pendingReleasePower ?? power, generation: generation)
+            }
         }
         for id in runtimeStates.keys {
             runtimeStates[id]?.sentFPS = 0
@@ -1069,11 +1133,11 @@ public final class AppController: ObservableObject {
         updateStatsTimerState()
     }
 
-    /// 退出仅释放实际接管设备，恢复先前电源与同步状态。
+    /// 退出仅释放实际接管设备，按退出策略设置最终电源并恢复同步参数。
     public func shutdownAndTurnOffWLEDs() async {
-        resumeTask?.cancel()
-        resumeTask = nil
-        await stopCapture()
+        isShuttingDown = true
+        cancelPendingResume()
+        await requestCapture(false, power: config.powerPolicy.onQuit)
     }
 
     private func handleFrame(pixelBuffer: CVPixelBuffer, group: SharedStreamGroup, memberIDs: [UUID]) {
@@ -1205,73 +1269,111 @@ public final class AppController: ObservableObject {
         }
     }
 
+    // MARK: - Power and user-presence lifecycle
+
+    /// CoreGraphics session dictionary provides a supplementary check, not a public lock-state API.
+    /// Distributed lock events are retained independently. Missing session information fails closed.
+    private static func currentSession() -> (onConsole: Bool?, locked: Bool, available: Bool) {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return (nil, false, false)
+        }
+        let onConsole = (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue
+        let locked = (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+        return (onConsole, locked, true)
+    }
+
+    private static func inputCounters() -> [UInt32] {
+        // Only event counts are read; no key content, event tap or Accessibility access.
+        let types: [CGEventType] = [.keyDown, .flagsChanged, .mouseMoved, .leftMouseDown,
+                                    .rightMouseDown, .otherMouseDown, .scrollWheel]
+        return types.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
+    }
+
+    private var isReadyToStart: Bool {
+        let session = Self.currentSession()
+        return powerGate.allInhibitorsCleared && session.available && session.onConsole != false
+            && !session.locked && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
+
     private func registerSleepWakeNotifications() {
         let nc = NSWorkspace.shared.notificationCenter
         let dnc = DistributedNotificationCenter.default()
-
-        // 1. 锁屏 / 解锁（对应 hyperion.ng osEvents.lockEnable）
-        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = true
-                await self?.suspendAndTurnOffLights()
+        for (name, event) in [
+            (NSNotification.Name("com.apple.screenIsLocked"), CapturePowerGate.Event.lock(true)),
+            (NSNotification.Name("com.apple.screenIsUnlocked"), CapturePowerGate.Event.lock(false))
+        ] {
+            dnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.handlePowerEvent(event) }
             }
         }
-        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = false
-                self?.scheduleResumeIfReady()
-            }
-        }
-
-        // 2. 显示器熄屏 / 唤醒
-        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isDisplayAsleep = true
-                await self?.suspendAndTurnOffLights()
-            }
-        }
-        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isDisplayAsleep = false
-                self?.scheduleResumeIfReady()
-            }
-        }
-
-        // 3. 系统休眠 / 唤醒（对应 hyperion.ng osEvents.suspendEnable）
-        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isSystemAsleep = true
-                await self?.suspendAndTurnOffLights()
-            }
-        }
-        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isSystemAsleep = false
-                self?.scheduleResumeIfReady()
+        let events: [(Notification.Name, CapturePowerGate.Event)] = [
+            (NSWorkspace.screensDidSleepNotification, .displaySleep(true)),
+            (NSWorkspace.screensDidWakeNotification, .displaySleep(false)),
+            (NSWorkspace.willSleepNotification, .systemSleep(true)),
+            (NSWorkspace.didWakeNotification, .systemSleep(false)),
+            (NSWorkspace.sessionDidResignActiveNotification, .inactiveSession(true)),
+            (NSWorkspace.sessionDidBecomeActiveNotification, .inactiveSession(false))
+        ]
+        for (name, event) in events {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.handlePowerEvent(event) }
             }
         }
     }
 
-    private func suspendAndTurnOffLights() async {
+    private func rememberPendingResume() {
+        guard !isShuttingDown, config.powerPolicy.resumeAfterWake,
+              config.instances.contains(where: \.isEnabled) else { return }
+        powerGate.rememberResume(input: Self.inputCounters())
+        isWaitingForResume = powerGate.pendingResume
+    }
+
+    private func cancelPendingResume() {
         resumeTask?.cancel()
         resumeTask = nil
-        if captureRequested { wasCapturingBeforeSuspend = true }
-        await stopCapture()
+        powerGate.cancelResume()
+        isWaitingForResume = false
+    }
+
+    private func handlePowerEvent(_ event: CapturePowerGate.Event) async {
+        guard !isShuttingDown else { return }
+        powerGate.observe(event, input: Self.inputCounters())
+        // Cancel a pending wake immediately if any inhibitor returns.
+        resumeTask?.cancel()
+        resumeTask = nil
+        if powerGate.shouldSuspend(policy: config.powerPolicy) {
+            if captureRequested { rememberPendingResume() }
+            if captureRequested || isCapturing || locatingInstanceID != nil {
+                await requestCapture(false, power: .turnOff)
+            }
+        }
+        scheduleResumeIfReady()
     }
 
     private func scheduleResumeIfReady() {
-        guard wasCapturingBeforeSuspend, !isScreenLocked, !isDisplayAsleep, !isSystemAsleep, !isCapturing else {
-            return
-        }
-        resumeTask?.cancel()
+        guard !isShuttingDown, powerGate.pendingResume, config.powerPolicy.resumeAfterWake,
+              powerGate.allInhibitorsCleared, resumeTask == nil else { return }
         resumeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard let self, !Task.isCancelled else { return }
-            guard self.wasCapturingBeforeSuspend, !self.isScreenLocked, !self.isDisplayAsleep, !self.isSystemAsleep, !self.isCapturing else {
-                return
+            // A notification can wake the display without unlocking it or generating HID input.
+            // Re-check after a short delay, and only poll while OS inhibitors are clear.
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+                guard let self, !Task.isCancelled, !self.isShuttingDown,
+                      self.powerGate.pendingResume, self.config.powerPolicy.resumeAfterWake,
+                      self.powerGate.allInhibitorsCleared else { return }
+                let session = Self.currentSession()
+                if self.powerGate.mayResume(
+                    policy: self.config.powerPolicy,
+                    sessionReady: session.available && session.onConsole != false && !session.locked,
+                    displayReady: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+                    input: Self.inputCounters()
+                ) {
+                    self.resumeTask = nil
+                    self.cancelPendingResume()
+                    await self.requestCapture(true)
+                    return
+                }
             }
-            self.wasCapturingBeforeSuspend = false
-            await self.startCapture()
         }
     }
 

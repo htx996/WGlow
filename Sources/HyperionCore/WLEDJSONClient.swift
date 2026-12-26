@@ -179,14 +179,15 @@ public final class WLEDJSONClient: @unchecked Sendable {
         )
     }
 
-    public static func releaseLiveStreamPayload(original: WLEDRealtimeState) -> [String: Any] {
-        var payload: [String: Any] = ["live": false, "on": original.isOn, "lor": original.liveOverride ?? 0]
+    public static func releaseLiveStreamPayload(original: WLEDRealtimeState, power: WLEDReleasePower = .restorePreviousPower) -> [String: Any] {
+        var payload: [String: Any] = ["live": false, "on": power.finalPower(previous: original.isOn), "lor": original.liveOverride ?? 0]
+        if power == .turnOff { payload["tt"] = 0 }
         if let sync = original.udpSync { payload["udpn"] = ["send": sync.send, "recv": sync.recv] }
         return payload
     }
 
-    public func releaseLiveStream(original: WLEDRealtimeState, config: WLEDServerConfig) async throws {
-        try await setState(Self.releaseLiveStreamPayload(original: original), config: config)
+    public func releaseLiveStream(original: WLEDRealtimeState, config: WLEDServerConfig, power: WLEDReleasePower = .restorePreviousPower) async throws {
+        try await setState(Self.releaseLiveStreamPayload(original: original, power: power), config: config)
     }
 
     public func setState(_ payload: [String: Any], config: WLEDServerConfig) async throws {

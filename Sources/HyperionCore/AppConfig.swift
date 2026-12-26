@@ -474,17 +474,20 @@ public enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable, Senda
 
 public struct AppConfig: Codable, Equatable, Sendable {
     public var autoStartCaptureOnLaunch: Bool
+    public var powerPolicy: CapturePowerPolicy
     public var menuBarIconStyle: MenuBarIconStyle
     public var instances: [LEDInstanceConfig]
     public var selectedInstanceID: UUID?
 
     public init(
         autoStartCaptureOnLaunch: Bool = true,
+        powerPolicy: CapturePowerPolicy = CapturePowerPolicy(),
         menuBarIconStyle: MenuBarIconStyle = .monochrome,
         instances: [LEDInstanceConfig] = [LEDInstanceConfig()],
         selectedInstanceID: UUID? = nil
     ) {
         self.autoStartCaptureOnLaunch = autoStartCaptureOnLaunch
+        self.powerPolicy = powerPolicy
         self.menuBarIconStyle = menuBarIconStyle
         self.instances = instances.isEmpty ? [LEDInstanceConfig()] : instances
         self.selectedInstanceID = selectedInstanceID ?? self.instances.first?.id
@@ -493,6 +496,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.autoStartCaptureOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartCaptureOnLaunch) ?? true
+        self.powerPolicy = try c.decodeIfPresent(CapturePowerPolicy.self, forKey: .powerPolicy) ?? CapturePowerPolicy()
         self.menuBarIconStyle = try c.decodeIfPresent(MenuBarIconStyle.self, forKey: .menuBarIconStyle) ?? .monochrome
         let decodedInstances = try c.decodeIfPresent([LEDInstanceConfig].self, forKey: .instances) ?? []
         self.instances = decodedInstances
@@ -500,7 +504,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autoStartCaptureOnLaunch, menuBarIconStyle, instances, selectedInstanceID
+        case autoStartCaptureOnLaunch, powerPolicy, menuBarIconStyle, instances, selectedInstanceID
     }
 
     private static let storageKey = "com.hyperionswift.config.v3"

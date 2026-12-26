@@ -274,12 +274,28 @@ struct SettingsView: View {
                         Text(kind.displayName).tag(kind)
                     }
                 }
-                Toggle("启动 App 时自动开始采集", isOn: $controller.config.autoStartCaptureOnLaunch)
                 Picker("菜单栏图标样式", selection: $controller.config.menuBarIconStyle) {
                     ForEach(MenuBarIconStyle.allCases) { style in
                         Text(style.displayName).tag(style)
                     }
                 }
+            }
+
+            Section("电源管理") {
+                Toggle("启动 App 时自动开启流光溢彩", isOn: $controller.config.autoStartCaptureOnLaunch)
+                Picker("停止同步时", selection: $controller.config.powerPolicy.onStop) {
+                    ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
+                }
+                Picker("退出 App 时", selection: $controller.config.powerPolicy.onQuit) {
+                    ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
+                }
+                Toggle("Mac 锁屏时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnLock)
+                Toggle("显示器熄屏时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnDisplaySleep)
+                Toggle("系统休眠时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnSystemSleep)
+                Toggle("解锁或实际操作后自动恢复", isOn: $controller.config.powerPolicy.resumeAfterWake)
+                Text("仅对 WGlow 直接接管的 WLED 管理电源。Hyperion / HyperHDR 后端仅释放当前输入优先级；通知点亮屏幕不会单独触发恢复。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if selectedInst.backendKind == .wled {
