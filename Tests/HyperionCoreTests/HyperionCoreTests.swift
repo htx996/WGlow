@@ -216,7 +216,8 @@ struct HyperionCoreTests {
         let cfg = BlackBorderConfig(enabled: true, threshold: 12, consistentFrameCount: 3, maxInconsistentCount: 1)
         let letterbox = DetectedBorder(top: 5, bottom: 5, left: 0, right: 0)
 
-        // 单帧异常黑边不应切换
+        // 初始化后保护已经确定的无黑边状态；后续单帧异常不应切换。
+        for _ in 0..<3 { #expect(proc.update(measured: .zero, config: cfg) == .zero) }
         #expect(proc.update(measured: letterbox, config: cfg) == .zero)
         #expect(proc.update(measured: letterbox, config: cfg) == .zero)
         // 连续第 3 帧确认后生效
@@ -291,11 +292,12 @@ struct HyperionCoreTests {
 
         let proc = BlackBorderProcessor()
         let cfg = BlackBorderConfig(enabled: true, threshold: 13, consistentFrameCount: 3, maxInconsistentCount: 1, unknownFrameCount: 2)
-        // ±1px 压缩抖动也应稳定完成确认
-        #expect(proc.update(measured: DetectedBorder(top: 13, bottom: 13), config: cfg) == .zero)
-        #expect(proc.update(measured: DetectedBorder(top: 14, bottom: 13), config: cfg) == .zero)
-        let locked = proc.update(measured: DetectedBorder(top: 13, bottom: 12), config: cfg)
+        // 初始暗场不建立边界；首个有效画面立刻采用检测值。
+        #expect(proc.update(measured: .unknown, config: cfg) == .zero)
+        let locked = proc.update(measured: DetectedBorder(top: 13, bottom: 13), config: cfg)
         #expect(locked == DetectedBorder(top: 13, bottom: 13))
+        #expect(proc.update(measured: DetectedBorder(top: 14, bottom: 13), config: cfg) == locked)
+        #expect(proc.update(measured: DetectedBorder(top: 13, bottom: 12), config: cfg) == locked)
 
         // 1 帧暗场保持，第 2 帧达到 unknownFrameCount 后才清零
         #expect(proc.update(measured: .unknown, config: cfg) == locked)

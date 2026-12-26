@@ -50,6 +50,8 @@ public struct ProcessedFrame: Sendable {
 public final class BlackBorderProcessor: @unchecked Sendable {
     private var activeBorder: DetectedBorder = .zero
     private var candidateBorder: DetectedBorder = .zero
+    private var hasInitialMeasurement = false
+    private var initialZeroCount = 0
     private var consistentCount: Int = 0
     private var inconsistentCount: Int = 0
     private var unknownCount: Int = 0
@@ -59,6 +61,8 @@ public final class BlackBorderProcessor: @unchecked Sendable {
     public func reset() {
         activeBorder = .zero
         candidateBorder = .zero
+        hasInitialMeasurement = false
+        initialZeroCount = 0
         consistentCount = 0
         inconsistentCount = 0
         unknownCount = 0
@@ -72,6 +76,7 @@ public final class BlackBorderProcessor: @unchecked Sendable {
 
         if measured.isUnknown {
             unknownCount += 1
+            if !hasInitialMeasurement { initialZeroCount = 0 }
             consistentCount = 0
             inconsistentCount = 0
             candidateBorder = activeBorder
@@ -84,6 +89,26 @@ public final class BlackBorderProcessor: @unchecked Sendable {
         unknownCount = 0
 
         let neededConfirm = max(1, config.consistentFrameCount)
+
+        // At stream startup there is no previous border to protect. A detected
+        // border can be used for the first visible frame. Keep an initial zero
+        // provisional until it has also been observed for the full confirmation
+        // period: on wake, the first frame may precede the letterboxed video.
+        if !hasInitialMeasurement {
+            if measured.isZero {
+                initialZeroCount += 1
+                if initialZeroCount >= neededConfirm { hasInitialMeasurement = true }
+                return .zero
+            }
+            activeBorder = measured
+            candidateBorder = measured
+            hasInitialMeasurement = true
+            initialZeroCount = 0
+            consistentCount = 0
+            inconsistentCount = 0
+            return activeBorder
+        }
+
         let maxInconsistent = max(0, config.maxInconsistentCount)
         let tolerance = 1
 

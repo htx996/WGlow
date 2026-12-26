@@ -4,6 +4,62 @@ import Testing
 
 @Suite("Pipeline regression tests")
 struct PipelineRegressionTests {
+    @Test("First letterboxed frame lights the physical seam without a delayed brightness jump")
+    func initialLetterboxAtPhysicalSeam() {
+        let width = 320, height = 180
+        var bgra = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 24..<(height - 24) {
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                bgra[offset] = 180
+                bgra[offset + 1] = 180
+                bgra[offset + 2] = 180
+                bgra[offset + 3] = 255
+            }
+        }
+        let layout = WLEDLayoutConfig(topCount: 35, rightCount: 18, bottomCount: 28, leftCount: 19,
+            startCorner: .bottomLeft, clockwise: true, startOffset: 81, hardwareLEDCount: 120,
+            blacklistStart: 100, blacklistCount: 20)
+        let capture = CaptureConfig(blackBorder: BlackBorderConfig(enabled: true, threshold: 13,
+            consistentFrameCount: 50))
+        let lut = ColorLUT(calibration: ColorCalibrationConfig(gammaRed: 1, gammaGreen: 1, gammaBlue: 1))
+        let processor = ImageProcessor()
+        var output: [UInt8] = []
+        bgra.withUnsafeBytes { bytes in
+            let border = processor.detectActiveBorder(baseAddress: bytes.baseAddress!, width: width,
+                height: height, bytesPerRow: width * 4, config: capture)
+            #expect(border.top > 0 && border.bottom > 0)
+            WLEDDDPProtocol.sampleEdgeLEDsBGRA(baseAddress: bytes.baseAddress!, srcWidth: width,
+                srcHeight: height, bytesPerRow: width * 4, border: border, layout: layout,
+                lut: lut, into: &output)
+        }
+        #expect(Array(output[0..<3]) == [180, 180, 180])
+        #expect(Array(output[99 * 3..<(99 * 3 + 3)]) == [180, 180, 180])
+        #expect(output[100 * 3..<120 * 3].allSatisfy { $0 == 0 })
+
+        // On unlock a transient full-screen frame can arrive before the video.
+        // It must not lock in the zero border for the next two seconds.
+        processor.resetBorderState()
+        let fullFrame = [UInt8](repeating: 180, count: width * height * 4)
+        fullFrame.withUnsafeBytes { bytes in
+            for _ in 0..<4 {
+                let border = processor.detectActiveBorder(baseAddress: bytes.baseAddress!, width: width,
+                    height: height, bytesPerRow: width * 4, config: capture)
+                #expect(border.isZero)
+            }
+        }
+        bgra.withUnsafeBytes { bytes in
+            let border = processor.detectActiveBorder(baseAddress: bytes.baseAddress!, width: width,
+                height: height, bytesPerRow: width * 4, config: capture)
+            #expect(border.top > 0 && border.bottom > 0)
+            WLEDDDPProtocol.sampleEdgeLEDsBGRA(baseAddress: bytes.baseAddress!, srcWidth: width,
+                srcHeight: height, bytesPerRow: width * 4, border: border, layout: layout,
+                lut: lut, into: &output)
+        }
+        #expect(Array(output[0..<3]) == [180, 180, 180])
+        #expect(Array(output[99 * 3..<(99 * 3 + 3)]) == [180, 180, 180])
+    }
+
     @Test("SDR sampling modes produce expected black/white averages")
     func samplingModes() {
         let cases: [(ColorSamplingMode, UInt8)] = [(.mean, 128), (.linearLight, 188), (.meanSquared, 180)]
