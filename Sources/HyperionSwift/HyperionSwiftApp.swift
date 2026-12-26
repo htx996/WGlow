@@ -140,14 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hosting.view.translatesAutoresizingMaskIntoConstraints = false
         menuBarHosting = hosting
 
-        let container: NSView
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 22
-            glass.contentView = hosting.view
-            container = glass
-        } else {
+        func legacyContainer() -> NSView {
             let visual = NSVisualEffectView()
             visual.material = .popover
             visual.blendingMode = .behindWindow
@@ -162,8 +155,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 hosting.view.topAnchor.constraint(equalTo: visual.topAnchor),
                 hosting.view.bottomAnchor.constraint(equalTo: visual.bottomAnchor)
             ])
-            container = visual
+            return visual
         }
+
+        let container: NSView
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = 22
+            glass.contentView = hosting.view
+            container = glass
+        } else {
+            container = legacyContainer()
+        }
+        #else
+        container = legacyContainer()
+        #endif
 
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 330, height: 340),
@@ -421,17 +429,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.flushConfigSave()
 
         Task { @MainActor in
-            let done = Task {
-                await self.controller.shutdownAndTurnOffWLEDs()
-            }
-            let timeout = Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                done.cancel()
-            }
-            await done.value
-            timeout.cancel()
+            // 等待设备归还；HTTP 客户端本身具有请求超时。
+            await self.controller.shutdownAndTurnOffWLEDs()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 }
+

@@ -1,0 +1,69 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main, 'dev/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Unit tests
+        run: swift test
+      - name: Release build
+        run: swift build -c release
+
+  package-test:
+    if: github.event_name == 'push'
+    needs: build-test
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prefer an installed Xcode 26 SDK for Liquid Glass
+        shell: bash
+        run: |
+          XCODE=""
+          for candidate in /Applications/Xcode_26*.app; do
+            if [[ -d "$candidate/Contents/Developer" ]]; then XCODE="$candidate"; fi
+          done
+          if [[ -n "$XCODE" && -d "$XCODE/Contents/Developer" ]]; then
+            echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+      - name: Build ad-hoc signed test app
+        shell: bash
+        run: |
+          xcodebuild -version
+          ACTOOL_BIN="$(xcrun --find actool)" bash scripts/build_app.sh
+          codesign --verify --deep --strict dist/WGlow.app
+      - name: Create headless test DMG
+        shell: bash
+        run: |
+          STAGING="$(mktemp -d)"
+          ditto dist/WGlow.app "$STAGING/WGlow.app"
+          ln -s /Applications "$STAGING/Applications"
+          mkdir -p dist
+          OUT="dist/WGlow-test-${GITHUB_SHA:0:7}-$(uname -m).dmg"
+          hdiutil create -volname "WGlow Test" -srcfolder "$STAGING" -format UDZO -ov "$OUT"
+          hdiutil verify "$OUT"
+          rm -rf "$STAGING"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WGlow-test-${{ github.sha }}-${{ runner.arch }}
+          path: dist/WGlow-test-*.dmg
+          if-no-files-found: error
+          retention-days: 14

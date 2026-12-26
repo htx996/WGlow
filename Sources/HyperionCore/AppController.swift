@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import CoreVideo
+import CoreGraphics
 import Network
 
 public struct InstanceRuntimeState: Equatable, Sendable {
@@ -14,12 +15,14 @@ public struct InstanceRuntimeState: Equatable, Sendable {
     public var wledInfo: WLEDDeviceInfo?
     public var hyperionInfo: HyperionServerInfo?
     public var lastError: String?
+    public var needsWLEDLiveTakeover = false
 
     public init() {}
 }
 
 private struct StreamSignature: Hashable {
     let displayID: UInt32
+    let dynamicRange: CaptureDynamicRangeMode
     let targetWidth: Int
     let targetHeight: Int
     let maxFPS: Int
@@ -34,9 +37,11 @@ private struct StreamSignature: Hashable {
     let blackBorderMaxRatio: Int
     let blackBorderConfirm: Int
     let blackBorderMaxInconsistent: Int
+    let blackBorderUnknownCount: Int
 
     init(config: CaptureConfig, resolvedDisplayID: UInt32) {
         self.displayID = resolvedDisplayID
+        self.dynamicRange = config.dynamicRange ?? .sdr
         self.targetWidth = config.targetWidth
         self.targetHeight = config.targetHeight
         self.maxFPS = config.maxFPS
@@ -51,6 +56,7 @@ private struct StreamSignature: Hashable {
         self.blackBorderMaxRatio = Int((config.blackBorder.maxBorderRatio * 100).rounded())
         self.blackBorderConfirm = config.blackBorder.consistentFrameCount
         self.blackBorderMaxInconsistent = config.blackBorder.maxInconsistentCount
+        self.blackBorderUnknownCount = config.blackBorder.unknownFrameCount
     }
 }
 
@@ -68,6 +74,7 @@ private final class SharedStreamGroup: @unchecked Sendable {
     private var lastResolutionWidth: Int = 0
     private var lastResolutionHeight: Int = 0
     private var cachedResolutionString: String = "-"
+    private var lastHDR = false
 
     init(signature: StreamSignature, captureConfig: CaptureConfig) {
         self.signature = signature
@@ -76,11 +83,12 @@ private final class SharedStreamGroup: @unchecked Sendable {
         self.imageProcessor = ImageProcessor()
     }
 
-    func resolutionString(width: Int, height: Int) -> String {
-        if width != lastResolutionWidth || height != lastResolutionHeight {
+    func resolutionString(width: Int, height: Int, hdr: Bool = false) -> String {
+        if width != lastResolutionWidth || height != lastResolutionHeight || hdr != lastHDR {
             lastResolutionWidth = width
             lastResolutionHeight = height
-            cachedResolutionString = "\(width)×\(height)"
+            lastHDR = hdr
+            cachedResolutionString = "\(width)×\(height)" + (hdr ? " HDR→SDR" : "")
         }
         return cachedResolutionString
     }
@@ -108,6 +116,11 @@ private final class InstanceOutputRunner: @unchecked Sendable {
     func stop() {
         wledClient?.stop()
         flatBufferClient?.stop(clearPriority: true)
+    }
+
+    func stopAndWait() async {
+        await wledClient?.stopAndWait()
+        await flatBufferClient?.stopAndWait()
     }
 }
 
@@ -219,10 +232,14 @@ public final class AppController: ObservableObject {
         didSet {
             scheduleConfigSave()
             pushLiveParametersToRunners()
+            if !config.powerPolicy.resumeAfterWake && powerGate.pendingResume {
+                cancelPendingResume()
+            }
         }
     }
 
     @Published public private(set) var isCapturing = false
+    @Published public private(set) var isWaitingForResume = false
     @Published public private(set) var displays: [DisplayInfo] = []
     @Published public private(set) var hasPermission: Bool = ScreenCaptureManager.hasScreenCapturePermission()
     @Published public private(set) var runtimeStates: [UUID: InstanceRuntimeState] = [:]
@@ -310,8 +327,19 @@ public final class AppController: ObservableObject {
     private var discoveryTask: Task<Void, Never>?
     private var configSaveWorkItem: DispatchWorkItem?
     private var lastPushedWLEDParams: [UUID: PushedWLEDParams] = [:]
-    /// 接管 WLED 实时流前保存的原始 `udpn` 同步状态，停用/退出关灯时一并恢复。
-    private var savedWLEDUDPSync: [UUID: WLEDUDPSyncState] = [:]
+    // 原设备地址与状态随接管记录保存，删除/改 IP 后仍能释放旧设备。
+    private struct WLEDLease: Sendable {
+        let server: WLEDServerConfig
+        let original: WLEDRealtimeState
+        var pendingReleasePower: WLEDReleasePower? = nil
+    }
+    private var wledLeases: [UUID: WLEDLease] = [:]
+    private var lifecycleTask: Task<Void, Never>?
+    private var captureRequested = false
+    private var lifecycleGeneration: UInt64 = 0
+    private var requestedReleasePower: WLEDReleasePower = .turnOff
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryDelay: TimeInterval = 1
 
     private let statsLock = NSLock()
     private var capturedCountWindow = 0
@@ -321,11 +349,9 @@ public final class AppController: ObservableObject {
     private var latestBorderByInstance: [UUID: DetectedBorder] = [:]
 
     private var statsTimer: Timer?
-    private var wasCapturingBeforeSuspend = false
-    private var isScreenLocked = false
-    private var isDisplayAsleep = false
-    private var isSystemAsleep = false
+    private var powerGate = CapturePowerGate()
     private var resumeTask: Task<Void, Never>?
+    private var isShuttingDown = false
 
     public init() {
         self.config = AppConfig.load()
@@ -333,6 +359,11 @@ public final class AppController: ObservableObject {
             self.config.selectedInstanceID = self.config.instances.first?.id
         }
         registerSleepWakeNotifications()
+        // Seed available state on launch; lock notification remains latched until explicit unlock.
+        let session = Self.currentSession()
+        powerGate.observe(.lock(session.locked), input: [])
+        if session.onConsole == false { powerGate.observe(.inactiveSession(true), input: []) }
+        powerGate.observe(.displaySleep(CGDisplayIsAsleep(CGMainDisplayID()) != 0), input: [])
         updateStatsTimerState()
 
         Task { [weak self] in
@@ -411,47 +442,16 @@ public final class AppController: ObservableObject {
     }
 
     public func setInstanceEnabled(id: UUID, enabled: Bool) {
-        guard let idx = config.instances.firstIndex(where: { $0.id == id }) else { return }
-        guard config.instances[idx].isEnabled != enabled else { return }
+        guard let idx = config.instances.firstIndex(where: { $0.id == id }),
+              config.instances[idx].isEnabled != enabled else { return }
         config.instances[idx].isEnabled = enabled
-        let inst = config.instances[idx]
-
-        if !enabled {
-            if locatingInstanceID == id {
-                stopStartLEDLocator()
-            }
-            runners[id]?.stop()
-            runners.removeValue(forKey: id)
-            if inst.backendKind == .wled {
-                let restoreUDPN = savedWLEDUDPSync.removeValue(forKey: id)
-                let blackBytes = [UInt8](repeating: 0, count: max(1, inst.wled.layout.outputLEDCount) * 3)
-                WLEDDirectClient.sendOneShotPattern(server: inst.wled, rgbBytes: blackBytes)
-                Task { [weak self, wledJSONClient] in
-                    try? await wledJSONClient.setPower(on: false, restoreUDPSync: restoreUDPN, config: inst.wled)
-                    await self?.refreshDeviceInfo(for: id)
-                }
-            }
-            if isCapturing {
-                let stillHasEnabled = config.instances.contains(where: \.isEnabled)
-                Task { [weak self] in
-                    guard let self else { return }
-                    if stillHasEnabled {
-                        await self.restartCapture()
-                    } else {
-                        await self.stopCapture()
-                    }
-                }
-            }
-        } else {
-            if isCapturing {
-                Task { [weak self] in
-                    await self?.restartCapture()
-                }
-            } else if inst.backendKind == .wled {
-                Task { [weak self] in
-                    try? await self?.wledJSONClient.resumeLiveStream(config: inst.wled)
-                    await self?.refreshDeviceInfo(for: id)
-                }
+        if !config.instances.contains(where: \.isEnabled) { cancelPendingResume() }
+        if !enabled && locatingInstanceID == id { stopStartLEDLocator() }
+        if captureRequested {
+            Task { [weak self] in
+                guard let self, self.captureRequested else { return }
+                if self.config.instances.contains(where: \.isEnabled) { await self.restartCapture() }
+                else { await self.stopCapture() }
             }
         }
     }
@@ -483,11 +483,7 @@ public final class AppController: ObservableObject {
         if renamingInstanceID == id {
             cancelRenameInstance()
         }
-        let wasCapturing = isCapturing
-        runners[id]?.stop()
-        runners.removeValue(forKey: id)
-        lastPushedWLEDParams.removeValue(forKey: id)
-        savedWLEDUDPSync.removeValue(forKey: id)
+        let wasCapturing = captureRequested
         runtimeStates.removeValue(forKey: id)
 
         var nextConfig = config
@@ -496,11 +492,12 @@ public final class AppController: ObservableObject {
             nextConfig.selectedInstanceID = nextConfig.instances.first?.id
         }
         config = nextConfig
+        if !config.instances.contains(where: \.isEnabled) { cancelPendingResume() }
 
         if wasCapturing {
             let stillHasEnabled = config.instances.contains(where: \.isEnabled)
             Task { [weak self] in
-                guard let self else { return }
+                guard let self, self.captureRequested else { return }
                 if stillHasEnabled {
                     await self.restartCapture()
                 } else {
@@ -601,7 +598,15 @@ public final class AppController: ObservableObject {
         layout.blacklistCount = 0
         layout.leadingBlacklistCount = 0
         if device.ledCount > 0 {
-            layout.hardwareLEDCount = device.ledCount
+            let n = min(4096, device.ledCount)
+            layout.hardwareLEDCount = n
+            let horizontal = Int(Double(n) * 0.3125)
+            let vertical = Int(Double(n) * 0.1875)
+            layout.topCount = horizontal
+            layout.bottomCount = horizontal
+            layout.rightCount = vertical
+            layout.leftCount = n - 2 * horizontal - vertical
+            layout.startOffset = 0
         }
         var inst = LEDInstanceConfig(
             name: device.name.isEmpty ? "WLED 灯带 #\(count)" : device.name,
@@ -687,7 +692,7 @@ public final class AppController: ObservableObject {
             config = imported
             configBackupIsError = false
             configBackupMessage = "已导入 \(imported.instances.count) 个实例的配置"
-            if isCapturing {
+            if captureRequested {
                 Task { await restartCapture() }
             } else if let selID = imported.selectedInstanceID {
                 Task { await refreshDeviceInfo(for: selID) }
@@ -707,9 +712,13 @@ public final class AppController: ObservableObject {
            inst.wled.layout != lastSentLocatorLayout {
             sendCurrentLocatorFrame(togglePulse: false)
         }
-        guard isCapturing else { return }
+        guard isCapturing, (try? config.validate()) != nil else { return }
         for inst in config.instances where inst.backendKind == .wled {
-            guard let wledClient = runners[inst.id]?.wledClient else { continue }
+            guard let wledClient = runners[inst.id]?.wledClient,
+                  let lease = wledLeases[inst.id],
+                  lease.server.host == inst.wled.host,
+                  lease.server.httpPort == inst.wled.httpPort,
+                  lease.server.ddpPort == inst.wled.ddpPort else { continue }
             let nextParams = PushedWLEDParams(
                 layout: inst.wled.layout,
                 calibration: inst.calibration,
@@ -731,21 +740,87 @@ public final class AppController: ObservableObject {
 
     public func toggleCapture() {
         Task {
-            if isCapturing {
-                await stopCapture()
-            } else {
-                await startCapture()
-            }
+            if captureRequested || powerGate.pendingResume { await stopCapture() }
+            else { await startCapture() }
         }
     }
 
-    public func startCapture() async {
-        await stopCapture()
-        globalError = nil
+    public func startCapture() async { await requestCapture(true) }
+    public func stopCapture() async {
+        cancelPendingResume()
+        await requestCapture(false, power: config.powerPolicy.onStop)
+    }
+    public func restartCapture() async { await requestCapture(true) }
+
+    /// 用户明确授权一次，仅针对点击时的实例及设备配置。
+    public func takeOverWLEDAndStart(id: UUID) async {
+        guard lifecycleTask == nil, isReadyToStart,
+              state(for: id).needsWLEDLiveTakeover,
+              let inst = config.instances.first(where: { $0.id == id && $0.isEnabled && $0.backendKind == .wled }) else { return }
+        await requestCapture(true, takeover: (id: id, server: inst.wled))
+    }
+
+    /// 生命周期请求串行化。旧任务若发生 await 重入，不得覆盖新请求。
+    private func requestCapture(_ running: Bool, automatic: Bool = false,
+                                takeover: (id: UUID, server: WLEDServerConfig)? = nil,
+                                power: WLEDReleasePower? = nil) async {
+        guard !running || !isShuttingDown else { return }
+        if running && !isReadyToStart {
+            rememberPendingResume()
+            // If state changed during reconfiguration, relinquish any active output now.
+            await requestCapture(false, power: .turnOff)
+            scheduleResumeIfReady()
+            return
+        }
+        if running { cancelPendingResume() }
+        let releasePower = power ?? (running && config.powerPolicy.onStop != .turnOff
+                                    ? .restorePreviousPower : config.powerPolicy.onStop)
+        requestedReleasePower = releasePower
+        captureRequested = running
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        if !automatic { recoveryDelay = 1 }
+        let previous = lifecycleTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.lifecycleGeneration == generation else { return }
+            await self.stopCaptureInternal(power: releasePower, generation: generation, explicitStop: !running)
+            guard self.lifecycleGeneration == generation, running, !self.isShuttingDown else { return }
+            // A sleep or lock may have arrived while releasing the previous devices.
+            guard self.isReadyToStart else {
+                self.captureRequested = false
+                self.rememberPendingResume()
+                self.scheduleResumeIfReady()
+                return
+            }
+            await self.startCaptureInternal(generation: generation, takeover: takeover)
+        }
+        lifecycleTask = task
+        await task.value
+        if lifecycleGeneration == generation { lifecycleTask = nil }
+    }
+
+    private func startCaptureInternal(generation: UInt64, takeover: (id: UUID, server: WLEDServerConfig)?) async {
+        if wledLeases.isEmpty { globalError = nil }
+        do { try config.validate() } catch {
+            globalError = error.localizedDescription
+            captureRequested = false
+            return
+        }
 
         let enabledInstances = config.instances.filter(\.isEnabled)
         guard !enabledInstances.isEmpty else {
             globalError = "请至少启用一个输出实例。"
+            captureRequested = false
+            return
+        }
+
+        if enabledInstances.contains(where: { $0.capture.dynamicRange == .hdrPQ }),
+           !ScreenCaptureManager.supportsHDRCapture {
+            globalError = ScreenCaptureError.unsupportedHDR.localizedDescription
+            captureRequested = false
             return
         }
 
@@ -753,10 +828,12 @@ public final class AppController: ObservableObject {
         guard hasPermission else {
             globalError = ScreenCaptureError.permissionDenied.localizedDescription
             onPermissionRequired?()
+            captureRequested = false
             return
         }
 
         await refreshDisplays()
+        guard lifecycleGeneration == generation else { return }
         let fallbackDisplayID = displays.first?.id ?? CGMainDisplayID()
 
         statsLock.withLock {
@@ -773,6 +850,49 @@ public final class AppController: ObservableObject {
         var groups: [StreamSignature: SharedStreamGroup] = [:]
 
         for inst in enabledInstances {
+            guard lifecycleGeneration == generation else { return }
+            updateRuntime(id: inst.id) { $0.needsWLEDLiveTakeover = false }
+            if inst.backendKind == .wled {
+                // 不自动抢占其他实时控制器；未完成恢复的旧接管也不能覆盖。
+                let unresolved = wledLeases.values.contains { lease in
+                    lease.server.host.caseInsensitiveCompare(inst.wled.host) == .orderedSame &&
+                    lease.server.httpPort == inst.wled.httpPort
+                }
+                if unresolved {
+                    updateRuntime(id: inst.id) { $0.lastError = "旧 WLED 状态尚未恢复，请检查设备网络。" }
+                    continue
+                }
+                do {
+                    let explicitlyAuthorized = takeover?.id == inst.id && takeover?.server == inst.wled
+                    let original = try await wledJSONClient.prepareRealtimeSnapshot(
+                        config: inst.wled, allowTakeover: explicitlyAuthorized,
+                        checkCurrent: {
+                            guard self.lifecycleGeneration == generation,
+                                  self.config.instances.contains(where: {
+                                      $0.id == inst.id && $0.isEnabled && $0.backendKind == .wled && $0.wled == inst.wled
+                                  }) else { throw CancellationError() }
+                        }
+                    )
+                    guard lifecycleGeneration == generation else { return }
+                    wledLeases[inst.id] = WLEDLease(server: inst.wled, original: original)
+                    try await wledJSONClient.resumeLiveStream(config: inst.wled, disableUDPSync: original.udpSync != nil)
+                    guard lifecycleGeneration == generation else { return }
+                } catch {
+                    guard lifecycleGeneration == generation else { return }
+                    updateRuntime(id: inst.id) {
+                        $0.lastError = error.localizedDescription
+                        $0.status = .failed(error.localizedDescription)
+                        if let wledError = error as? WLEDJSONError {
+                            switch wledError {
+                            case .alreadyLive, .realtimeStillActive: $0.needsWLEDLiveTakeover = true
+                            default: break
+                            }
+                        }
+                    }
+                    await releaseWLEDLease(id: inst.id)
+                    continue
+                }
+            }
             let runner = InstanceOutputRunner(id: inst.id, backendKind: inst.backendKind)
             var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
             rt.lastError = nil
@@ -783,9 +903,10 @@ public final class AppController: ObservableObject {
             switch inst.backendKind {
             case .wled:
                 if let wledClient = runner.wledClient {
-                    wledClient.onStatusChanged = { [weak self] status in
+                    wledClient.onStatusChanged = { [weak self, weak runner] status in
                         Task { @MainActor in
-                            self?.updateRuntime(id: inst.id) { $0.status = status }
+                            guard let self, let runner, self.runners[inst.id] === runner else { return }
+                            self.updateRuntime(id: inst.id) { $0.status = status }
                         }
                     }
                     wledClient.onFrameSent = { [weak self] in
@@ -804,9 +925,10 @@ public final class AppController: ObservableObject {
                 }
             case .hyperion:
                 if let flatBufferClient = runner.flatBufferClient {
-                    flatBufferClient.onStatusChanged = { [weak self] status in
+                    flatBufferClient.onStatusChanged = { [weak self, weak runner] status in
                         Task { @MainActor in
-                            self?.updateRuntime(id: inst.id) { $0.status = status }
+                            guard let self, let runner, self.runners[inst.id] === runner else { return }
+                            self.updateRuntime(id: inst.id) { $0.status = status }
                         }
                     }
                     flatBufferClient.onFrameSent = { [weak self] in
@@ -820,6 +942,7 @@ public final class AppController: ObservableObject {
             }
 
             newRunners[inst.id] = runner
+            runners[inst.id] = runner
 
             // 按采集参数签名分组，共享同一路 SCStream
             let resolvedID = inst.capture.displayID ?? fallbackDisplayID
@@ -850,128 +973,260 @@ public final class AppController: ObservableObject {
         self.streamGroups = groups
 
         // 2. 启动所有去重后的共享采集流
-        var startedAny = false
+        var startedCount = 0
+        var failedIDs = [UUID]()
         for group in groups.values {
+            guard lifecycleGeneration == generation else { return }
             let memberIDs = group.memberInstanceIDs
             group.captureManager.onFrame = { [weak self, weak group] pixelBuffer in
                 guard let self, let group else { return }
                 self.handleFrame(pixelBuffer: pixelBuffer, group: group, memberIDs: memberIDs)
             }
-            group.captureManager.onError = { [weak self] error in
+            group.captureManager.onError = { [weak self, weak group] error in
                 Task { @MainActor in
-                    self?.globalError = error.localizedDescription
+                    guard let self, let group, self.streamGroups[group.signature] === group else { return }
+                    if let captureError = error as? ScreenCaptureError, case .unexpectedFrameFormat = captureError {
+                        self.globalError = captureError.localizedDescription
+                        await self.stopCapture()
+                    } else {
+                        self.scheduleCaptureRecovery(reason: error.localizedDescription)
+                    }
                 }
             }
-            group.captureManager.onDisplaysChanged = { [weak self] in
+            group.captureManager.onDisplaysChanged = { [weak self, weak group] in
                 Task { @MainActor in
-                    await self?.refreshDisplays()
-                    if self?.isCapturing == true {
-                        await self?.restartCapture()
-                    }
+                    guard let self, let group, self.streamGroups[group.signature] === group else { return }
+                    self.scheduleCaptureRecovery(reason: "显示器配置变化，正在重新连接")
                 }
             }
 
             do {
                 try await group.captureManager.start(config: group.captureConfig)
-                startedAny = true
+                guard lifecycleGeneration == generation else { return }
+                startedCount += 1
             } catch {
                 globalError = error.localizedDescription
+                failedIDs.append(contentsOf: memberIDs)
                 for id in memberIDs {
-                    updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                    updateRuntime(id: id) { $0.lastError = error.localizedDescription; $0.status = .failed(error.localizedDescription) }
                 }
             }
         }
 
-        activeStreamCount = startedAny ? groups.count : 0
-        isCapturing = startedAny
-        updateStatsTimerState()
-        if !startedAny {
-            await stopCapture()
-        } else {
-            // 确保被退出/锁屏关掉的 WLED 自动重新开灯、显式置位 live:true 并临时关闭 udpn（对齐 hyperion.ng）
-            for inst in enabledInstances where inst.backendKind == .wled {
-                Task { [weak self] in
-                    guard let self else { return }
-                    if self.savedWLEDUDPSync[inst.id] == nil,
-                       let before = try? await self.wledJSONClient.fetchDeviceInfo(config: inst.wled),
-                       let udpn = before.udpSync {
-                        self.savedWLEDUDPSync[inst.id] = udpn
+        guard lifecycleGeneration == generation else { return }
+
+        // Only the first actual DDP frame may wake an off WLED. Its HTTP power bit is
+        // updated after the receiver reports DDP active, avoiding the old preset flash.
+        let captureFailedIDs = Set(failedIDs)
+        let targets = enabledInstances.filter { inst in
+            inst.backendKind == .wled && !captureFailedIDs.contains(inst.id)
+                && runners[inst.id]?.wledClient != nil
+        }
+        let confirmations = await withTaskGroup(of: (UUID, String?, Bool).self,
+                                               returning: [(UUID, String?, Bool)].self) { tasks in
+            for inst in targets {
+                guard let runner = runners[inst.id], let client = runner.wledClient else { continue }
+                tasks.addTask { @MainActor [weak self] in
+                    guard let self else { return (inst.id, "启动已取消", false) }
+                    do {
+                        try await self.wledJSONClient.confirmDDPAndEnablePower(
+                            config: inst.wled,
+                            sentFrame: { client.sentFrameEvidence() },
+                            checkCurrent: {
+                                guard self.lifecycleGeneration == generation, self.captureRequested,
+                                      self.isReadyToStart, self.runners[inst.id] === runner,
+                                      self.config.instances.contains(where: {
+                                          $0.id == inst.id && $0.isEnabled && $0.backendKind == .wled && $0.wled == inst.wled
+                                      }) else { throw CancellationError() }
+                            }
+                        )
+                        return (inst.id, nil, false)
+                    } catch {
+                        let foreign: Bool
+                        if let wledError = error as? WLEDJSONError, case .differentRealtimeSource = wledError { foreign = true }
+                        else { foreign = false }
+                        return (inst.id, error.localizedDescription, foreign)
                     }
-                    guard self.isCapturing else { return }
-                    try? await self.wledJSONClient.resumeLiveStream(config: inst.wled)
-                    await self.refreshDeviceInfo(for: inst.id)
                 }
             }
-            for inst in enabledInstances where inst.backendKind == .hyperion {
-                Task { [weak self] in
-                    await self?.refreshDeviceInfo(for: inst.id)
+            var results: [(UUID, String?, Bool)] = []
+            for await result in tasks { results.append(result) }
+            return results
+        }
+
+        guard lifecycleGeneration == generation else { return }
+        var foreignSources = Set<UUID>()
+        for (id, error, foreign) in confirmations {
+            if let error {
+                failedIDs.append(id)
+                if foreign { foreignSources.insert(id) }
+                updateRuntime(id: id) {
+                    $0.status = .failed(error)
+                    $0.lastError = error
+                    $0.needsWLEDLiveTakeover = foreign
                 }
             }
         }
-    }
 
-    public func stopCapture() async {
-        stopStartLEDLocator()
-        let existingGroups = Array(streamGroups.values)
-        streamGroups.removeAll()
-        for group in existingGroups {
+        // 不让任何确认失败的实例继续发送帧或占用设备。
+        for id in failedIDs {
+            guard lifecycleGeneration == generation else { return }
+            if let runner = runners.removeValue(forKey: id) { await runner.stopAndWait() }
+            if foreignSources.contains(id) {
+                // A different stream appeared during acquisition; do not clear its live mode
+                // or change its power state. Restore only the UDP notification flags we changed.
+                if let lease = wledLeases.removeValue(forKey: id), let sync = lease.original.udpSync {
+                    do {
+                        try await wledJSONClient.setState(["udpn": ["send": sync.send, "recv": sync.recv]], config: lease.server)
+                    } catch {
+                        updateRuntime(id: id) { $0.lastError = "其他实时源已接管；UDP 同步恢复失败：\(error.localizedDescription)" }
+                    }
+                }
+            } else {
+                await releaseWLEDLease(id: id)
+            }
+        }
+        guard lifecycleGeneration == generation else { return }
+
+        // All runners in a failed group are stopped before releasing the shared SCStream.
+        // Never mutate the frozen capture-thread runner arrays while streaming.
+        for group in Array(streamGroups.values) where group.memberInstanceIDs.allSatisfy({ runners[$0] == nil }) {
+            streamGroups.removeValue(forKey: group.signature)
             await group.captureManager.stop()
         }
-
-        let existingRunners = Array(runners.values)
-        runners.removeAll()
-        lastPushedWLEDParams.removeAll()
-        for runner in existingRunners {
-            runner.stop()
-        }
-
-        activeStreamCount = 0
-        isCapturing = false
-        captureFPS = 0
-        for id in runtimeStates.keys {
-            runtimeStates[id]?.sentFPS = 0
-        }
+        guard lifecycleGeneration == generation else { return }
+        startedCount = streamGroups.count
+        activeStreamCount = startedCount
+        isCapturing = startedCount > 0
         updateStatsTimerState()
-    }
-
-    /// 仅熄灭并关闭所有已启用 WLED（不修改 isCapturing 以外的保存状态）。
-    private func powerOffEnabledWLEDs() async {
-        let wledInstances = config.instances.filter { $0.isEnabled && $0.backendKind == .wled }
-        guard !wledInstances.isEmpty else { return }
-
-        await withTaskGroup(of: Void.self) { group in
-            for inst in wledInstances {
-                let restoreUDPN = savedWLEDUDPSync.removeValue(forKey: inst.id)
-                let blackBytes = [UInt8](repeating: 0, count: max(1, inst.wled.layout.outputLEDCount) * 3)
-                WLEDDirectClient.sendOneShotPattern(server: inst.wled, rgbBytes: blackBytes)
-                group.addTask { [wledJSONClient] in
-                    try? await wledJSONClient.setPower(on: false, restoreUDPSync: restoreUDPN, config: inst.wled)
-                }
+        if !captureFailedIDs.isEmpty {
+            scheduleCaptureRecovery(reason: globalError ?? "采集组启动失败")
+        } else if startedCount == 0 {
+            if enabledInstances.contains(where: { state(for: $0.id).needsWLEDLiveTakeover }) {
+                globalError = "WLED 实时模式冲突，请停止其他实时源或手动接管。"
+            } else {
+                globalError = enabledInstances.compactMap { state(for: $0.id).lastError }.first
+                    ?? "未能启动任何输出。请检查设备状态与网络。"
+            }
+            captureRequested = false
+        } else {
+            if recoveryTask == nil { recoveryDelay = 1 }
+            if !failedIDs.isEmpty { globalError = "部分 WLED 输出未确认实时接收，其他输出仍在运行。" }
+            for inst in enabledInstances where runners[inst.id] != nil {
+                Task { [weak self] in await self?.refreshDeviceInfo(for: inst.id) }
             }
         }
     }
 
-    /// 退出软件时调用：停止抓屏，并向所有已启用 WLED 发送全黑帧 + 关闭电源 (`on: false`)。
-    public func shutdownAndTurnOffWLEDs() async {
-        resumeTask?.cancel()
-        resumeTask = nil
-        await stopCapture()
-        await powerOffEnabledWLEDs()
+    private func scheduleCaptureRecovery(reason: String) {
+        guard captureRequested, !isShuttingDown, recoveryTask == nil else { return }
+        globalError = reason
+        // 故障后不要无限期维持旧色；串行停止并恢复接管状态，再退避重启。
+        for runner in runners.values { runner.stop() }
+        let delay = recoveryDelay
+        recoveryDelay = min(15, recoveryDelay * 2)
+        let generation = lifecycleGeneration
+        recoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.captureRequested, self.lifecycleGeneration == generation else { return }
+            self.recoveryTask = nil
+            await self.requestCapture(true, automatic: true, power: self.config.powerPolicy.onStop)
+        }
     }
 
-    public func restartCapture() async {
-        await stopCapture()
-        await startCapture()
+    private func finishWLEDRelease(id: UUID, issuedPower: WLEDReleasePower, generation: UInt64) {
+        guard var lease = wledLeases[id] else { return }
+        if issuedPower.requiresCorrection(to: requestedReleasePower, previous: lease.original.isOn,
+                                          newerStop: lifecycleGeneration != generation && !captureRequested) {
+            // An explicit stop/sleep/quit arrived while an older HTTP release was in flight.
+            // The queued lifecycle request must still apply its final power state to this device.
+            lease.pendingReleasePower = requestedReleasePower
+            wledLeases[id] = lease
+        } else {
+            wledLeases.removeValue(forKey: id)
+        }
+    }
+
+    private func releaseWLEDLease(id: UUID, power: WLEDReleasePower = .restorePreviousPower) async {
+        guard var lease = wledLeases[id] else { return }
+        let generation = lifecycleGeneration
+        let finalPower = lease.pendingReleasePower ?? power
+        lease.pendingReleasePower = finalPower
+        wledLeases[id] = lease
+        do {
+            try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server, power: finalPower)
+            finishWLEDRelease(id: id, issuedPower: finalPower, generation: generation)
+        } catch {
+            updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error.localizedDescription)" }
+            globalError = "WLED \(lease.server.host) 状态恢复失败；再次停止或启动时将重试。"
+        }
+    }
+
+    private func stopCaptureInternal(power: WLEDReleasePower, generation: UInt64, explicitStop: Bool) async {
+        stopStartLEDLocator()
+        let existingGroups = Array(streamGroups.values)
+        let existingRunners = Array(runners.values)
+        streamGroups.removeAll()
+        runners.removeAll()
+        lastPushedWLEDParams.removeAll()
+        isCapturing = false
+        activeStreamCount = 0
+        captureFPS = 0
+        // 先停输出，再释放设备，避免停止过程中继续覆盖原始状态。
+        for runner in existingRunners { await runner.stopAndWait() }
+        for group in existingGroups { await group.captureManager.stop() }
+
+        for id in Array(wledLeases.keys) {
+            if explicitStop || wledLeases[id]?.pendingReleasePower == nil {
+                wledLeases[id]?.pendingReleasePower = power
+            }
+        }
+        let leases = wledLeases
+        let failures = await withTaskGroup(of: (UUID, String?).self, returning: [(UUID, String?)].self) { group in
+            for (id, lease) in leases {
+                group.addTask { [wledJSONClient] in
+                    do {
+                        try await wledJSONClient.releaseLiveStream(original: lease.original, config: lease.server,
+                                                                  power: lease.pendingReleasePower ?? power)
+                        return (id, nil)
+                    } catch { return (id, error.localizedDescription) }
+                }
+            }
+            var results = [(UUID, String?)]()
+            for await result in group { results.append(result) }
+            return results
+        }
+        for (id, error) in failures {
+            if let error {
+                updateRuntime(id: id) { $0.lastError = "WLED 状态恢复失败：\(error)" }
+                globalError = "部分 WLED 状态恢复失败；再次停止或启动时将重试。"
+            } else if let lease = leases[id] {
+                finishWLEDRelease(id: id, issuedPower: lease.pendingReleasePower ?? power, generation: generation)
+            }
+        }
+        for id in runtimeStates.keys {
+            runtimeStates[id]?.sentFPS = 0
+            runtimeStates[id]?.status = .disconnected
+        }
+        updateStatsTimerState()
+    }
+
+    /// 退出仅释放实际接管设备，按退出策略设置最终电源并恢复同步参数。
+    public func shutdownAndTurnOffWLEDs() async {
+        isShuttingDown = true
+        cancelPendingResume()
+        await requestCapture(false, power: config.powerPolicy.onQuit)
     }
 
     private func handleFrame(pixelBuffer: CVPixelBuffer, group: SharedStreamGroup, memberIDs: [UUID]) {
-        if !group.needsFullRGB {
-            // 纯 WLED 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
+        let hdr = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_ARGB2101010LEPacked
+        if !group.needsFullRGB && !hdr {
+            // 纯 WLED SDR 模式零拷贝快路径：单次 Lock 同时完成隔像素黑边检测与边缘采样
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
             guard width > 0, height > 0 else { return }
 
-            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
             guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
             let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
@@ -1007,7 +1262,7 @@ public final class AppController: ObservableObject {
             return
         }
 
-        let res = group.resolutionString(width: frame.width, height: frame.height)
+        let res = group.resolutionString(width: frame.width, height: frame.height, hdr: hdr)
         statsLock.withLock {
             capturedCountWindow += 1
             for id in memberIDs {
@@ -1092,76 +1347,111 @@ public final class AppController: ObservableObject {
         }
     }
 
+    // MARK: - Power and user-presence lifecycle
+
+    /// CoreGraphics session dictionary provides a supplementary check, not a public lock-state API.
+    /// Distributed lock events are retained independently. Missing session information fails closed.
+    private static func currentSession() -> (onConsole: Bool?, locked: Bool, available: Bool) {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return (nil, false, false)
+        }
+        let onConsole = (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue
+        let locked = (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+        return (onConsole, locked, true)
+    }
+
+    private static func inputCounters() -> [UInt32] {
+        // Only event counts are read; no key content, event tap or Accessibility access.
+        let types: [CGEventType] = [.keyDown, .flagsChanged, .mouseMoved, .leftMouseDown,
+                                    .rightMouseDown, .otherMouseDown, .scrollWheel]
+        return types.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
+    }
+
+    private var isReadyToStart: Bool {
+        let session = Self.currentSession()
+        return powerGate.allInhibitorsCleared && session.available && session.onConsole != false
+            && !session.locked && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
+
     private func registerSleepWakeNotifications() {
         let nc = NSWorkspace.shared.notificationCenter
         let dnc = DistributedNotificationCenter.default()
-
-        // 1. 锁屏 / 解锁（对应 hyperion.ng osEvents.lockEnable）
-        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = true
-                await self?.suspendAndTurnOffLights()
+        for (name, event) in [
+            (NSNotification.Name("com.apple.screenIsLocked"), CapturePowerGate.Event.lock(true)),
+            (NSNotification.Name("com.apple.screenIsUnlocked"), CapturePowerGate.Event.lock(false))
+        ] {
+            dnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.handlePowerEvent(event) }
             }
         }
-        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = false
-                self?.scheduleResumeIfReady()
-            }
-        }
-
-        // 2. 显示器熄屏 / 唤醒
-        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isDisplayAsleep = true
-                await self?.suspendAndTurnOffLights()
-            }
-        }
-        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isDisplayAsleep = false
-                self?.scheduleResumeIfReady()
-            }
-        }
-
-        // 3. 系统休眠 / 唤醒（对应 hyperion.ng osEvents.suspendEnable）
-        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isSystemAsleep = true
-                await self?.suspendAndTurnOffLights()
-            }
-        }
-        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isSystemAsleep = false
-                self?.scheduleResumeIfReady()
+        let events: [(Notification.Name, CapturePowerGate.Event)] = [
+            (NSWorkspace.screensDidSleepNotification, .displaySleep(true)),
+            (NSWorkspace.screensDidWakeNotification, .displaySleep(false)),
+            (NSWorkspace.willSleepNotification, .systemSleep(true)),
+            (NSWorkspace.didWakeNotification, .systemSleep(false)),
+            (NSWorkspace.sessionDidResignActiveNotification, .inactiveSession(true)),
+            (NSWorkspace.sessionDidBecomeActiveNotification, .inactiveSession(false))
+        ]
+        for (name, event) in events {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.handlePowerEvent(event) }
             }
         }
     }
 
-    private func suspendAndTurnOffLights() async {
+    private func rememberPendingResume() {
+        guard !isShuttingDown, config.powerPolicy.resumeAfterWake,
+              config.instances.contains(where: \.isEnabled) else { return }
+        powerGate.rememberResume(input: Self.inputCounters())
+        isWaitingForResume = powerGate.pendingResume
+    }
+
+    private func cancelPendingResume() {
         resumeTask?.cancel()
         resumeTask = nil
-        if isCapturing {
-            wasCapturingBeforeSuspend = true
+        powerGate.cancelResume()
+        isWaitingForResume = false
+    }
+
+    private func handlePowerEvent(_ event: CapturePowerGate.Event) async {
+        guard !isShuttingDown else { return }
+        powerGate.observe(event, input: Self.inputCounters())
+        // Cancel a pending wake immediately if any inhibitor returns.
+        resumeTask?.cancel()
+        resumeTask = nil
+        if powerGate.shouldSuspend(policy: config.powerPolicy) {
+            if captureRequested { rememberPendingResume() }
+            if captureRequested || isCapturing || locatingInstanceID != nil {
+                await requestCapture(false, power: .turnOff)
+            }
         }
-        await stopCapture()
-        await powerOffEnabledWLEDs()
+        scheduleResumeIfReady()
     }
 
     private func scheduleResumeIfReady() {
-        guard wasCapturingBeforeSuspend, !isScreenLocked, !isDisplayAsleep, !isSystemAsleep, !isCapturing else {
-            return
-        }
-        resumeTask?.cancel()
+        guard !isShuttingDown, powerGate.pendingResume, config.powerPolicy.resumeAfterWake,
+              powerGate.allInhibitorsCleared, resumeTask == nil else { return }
         resumeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard let self, !Task.isCancelled else { return }
-            guard self.wasCapturingBeforeSuspend, !self.isScreenLocked, !self.isDisplayAsleep, !self.isSystemAsleep, !self.isCapturing else {
-                return
+            // A notification can wake the display without unlocking it or generating HID input.
+            // Re-check after a short delay, and only poll while OS inhibitors are clear.
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+                guard let self, !Task.isCancelled, !self.isShuttingDown,
+                      self.powerGate.pendingResume, self.config.powerPolicy.resumeAfterWake,
+                      self.powerGate.allInhibitorsCleared else { return }
+                let session = Self.currentSession()
+                if self.powerGate.mayResume(
+                    policy: self.config.powerPolicy,
+                    sessionReady: session.available && session.onConsole != false && !session.locked,
+                    displayReady: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+                    input: Self.inputCounters()
+                ) {
+                    self.resumeTask = nil
+                    self.cancelPendingResume()
+                    await self.requestCapture(true)
+                    return
+                }
             }
-            self.wasCapturingBeforeSuspend = false
-            await self.startCapture()
         }
     }
 
@@ -1202,7 +1492,7 @@ public final class AppController: ObservableObject {
                 let info = try await wledJSONClient.fetchDeviceInfo(config: inst.wled)
                 updateRuntime(id: id) {
                     $0.wledInfo = info
-                    $0.lastError = nil
+                    if !$0.needsWLEDLiveTakeover { $0.lastError = nil }
                 }
             } catch {
                 updateRuntime(id: id) {
@@ -1286,17 +1576,25 @@ public final class AppController: ObservableObject {
     public func resumeLiveStream(id: UUID) async {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
+            guard let lease = wledLeases[id], let client = runners[id]?.wledClient else {
+                updateRuntime(id: id) {
+                    if !$0.needsWLEDLiveTakeover { $0.lastError = "请先开启屏幕同步。" }
+                }
+                return
+            }
             do {
-                try await wledJSONClient.resumeLiveStream(config: inst.wled)
+                try await wledJSONClient.resumeLiveStream(config: lease.server, disableUDPSync: lease.original.udpSync != nil)
             } catch {
                 updateRuntime(id: id) { $0.lastError = error.localizedDescription }
+                return
             }
-            runners[id]?.wledClient?.setPaused(false)
+            guard runners[id]?.wledClient === client else { return }
+            client.setPaused(false)
             updateRuntime(id: id) { $0.isPausedForOverride = false }
         } else {
-            runners[id]?.flatBufferClient?.sendClear()
             do {
                 try await hyperionJSONRPCClient.clearPriority(inst.hyperion.priority, config: inst.hyperion)
+                runners[id]?.flatBufferClient?.sendClear()
             } catch {
                 updateRuntime(id: id) { $0.lastError = error.localizedDescription }
             }
@@ -1511,3 +1809,4 @@ public final class AppController: ObservableObject {
         }
     }
 }
+

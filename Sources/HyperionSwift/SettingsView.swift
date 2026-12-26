@@ -274,12 +274,28 @@ struct SettingsView: View {
                         Text(kind.displayName).tag(kind)
                     }
                 }
-                Toggle("启动 App 时自动开始采集", isOn: $controller.config.autoStartCaptureOnLaunch)
                 Picker("菜单栏图标样式", selection: $controller.config.menuBarIconStyle) {
                     ForEach(MenuBarIconStyle.allCases) { style in
                         Text(style.displayName).tag(style)
                     }
                 }
+            }
+
+            Section("电源管理") {
+                Toggle("启动 App 时自动开启流光溢彩", isOn: $controller.config.autoStartCaptureOnLaunch)
+                Picker("停止同步时", selection: $controller.config.powerPolicy.onStop) {
+                    ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
+                }
+                Picker("退出 App 时", selection: $controller.config.powerPolicy.onQuit) {
+                    ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
+                }
+                Toggle("Mac 锁屏时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnLock)
+                Toggle("显示器熄屏时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnDisplaySleep)
+                Toggle("系统休眠时暂停同步并关灯", isOn: $controller.config.powerPolicy.suspendOnSystemSleep)
+                Toggle("解锁或实际操作后自动恢复", isOn: $controller.config.powerPolicy.resumeAfterWake)
+                Text("仅对 WGlow 直接接管的 WLED 管理电源。Hyperion / HyperHDR 后端仅释放当前输入优先级；通知点亮屏幕不会单独触发恢复。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if selectedInst.backendKind == .wled {
@@ -309,8 +325,8 @@ struct SettingsView: View {
                                     controller.config.instances[idx].hyperion.priority = Int32(val)
                                 }
                             ),
-                            minValue: 0,
-                            maxValue: 254
+                            minValue: 100,
+                            maxValue: 199
                         )
                     }
                     SecureField("Auth Token（可选）", text: instanceBinding(selectedID, \.hyperion.authToken, fallback: selectedInst.hyperion.authToken))
@@ -693,6 +709,16 @@ struct SettingsView: View {
     private func colorAndSmoothingTab(index: Int) -> some View {
         Form {
             Section("色彩校准（预计算 LUT 查表，修改即时生效）") {
+                Picker("区域取色", selection: Binding(
+                    get: { controller.config.instances[index].calibration.samplingMode ?? .mean },
+                    set: { controller.config.instances[index].calibration.samplingMode = $0 }
+                )) {
+                    ForEach(ColorSamplingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Text("线性光平均按 sRGB 解码后取色；均方根平均突出亮部。两者均不等同于原生 HDR 采集。")
+                    .font(.caption).foregroundStyle(.secondary)
                 sliderRow("亮度", value: $controller.config.instances[index].calibration.brightness, range: 0.05...1.0, format: "%.2f")
                 sliderRow("饱和度", value: $controller.config.instances[index].calibration.saturation, range: 0.0...2.5, format: "%.2f")
                 sliderRow("Gamma R", value: $controller.config.instances[index].calibration.gammaRed, range: 0.5...4.0, format: "%.2f")
@@ -718,6 +744,14 @@ struct SettingsView: View {
             Section("时间无关平滑引擎") {
                 Toggle("启用平滑过渡", isOn: $controller.config.instances[index].smoothing.enabled)
                 if controller.config.instances[index].smoothing.enabled {
+                    Picker("平滑模式", selection: Binding(
+                        get: { controller.config.instances[index].smoothing.mode ?? .exponential },
+                        set: { controller.config.instances[index].smoothing.mode = $0 }
+                    )) {
+                        ForEach(SmoothingMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
                     sliderRow("过渡时间(ms)", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f")
                     sliderRow("输出频率(Hz)", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f")
                 }
@@ -767,6 +801,17 @@ struct SettingsView: View {
                     labeledNumberField("目标高", value: $controller.config.instances[index].capture.targetHeight, minValue: 9, maxValue: 360)
                     Stepper("FPS: \(controller.config.instances[index].capture.maxFPS)", value: $controller.config.instances[index].capture.maxFPS, in: 5...60, step: 5)
                 }
+                Picker("采集动态范围", selection: Binding(
+                    get: { controller.config.instances[index].capture.dynamicRange ?? .sdr },
+                    set: { controller.config.instances[index].capture.dynamicRange = $0 }
+                )) {
+                    Text(CaptureDynamicRangeMode.sdr.displayName).tag(CaptureDynamicRangeMode.sdr)
+                    if ScreenCaptureManager.supportsHDRCapture || controller.config.instances[index].capture.dynamicRange == .hdrPQ {
+                        Text(CaptureDynamicRangeMode.hdrPQ.displayName).tag(CaptureDynamicRangeMode.hdrPQ)
+                    }
+                }
+                Text("HDR 实验模式需要 Apple Silicon / macOS 15+，将 10-bit PQ 画面转换为灯带可用的 SDR；更改后重启采集。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
             }
 
@@ -880,6 +925,15 @@ struct SettingsView: View {
                     Text(err)
                         .font(.caption2)
                         .foregroundStyle(.red)
+                }
+                if inst.isEnabled && inst.backendKind == .wled && st.needsWLEDLiveTakeover {
+                    Text("请先停止其他实时控制器，再清除旧实时模式。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Button("接管并启动") {
+                        Task { await controller.takeOverWLEDAndStart(id: inst.id) }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
 
@@ -1429,15 +1483,15 @@ struct LiquidGlassBackground: NSViewRepresentable {
     var interactive: Bool = false
 
     func makeNSView(context: Context) -> NSView {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = cornerRadius
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = interactive
-            }
+            configureInteractive(glass)
             return glass
         }
+        #endif
         let visual = NSVisualEffectView()
         visual.material = .hudWindow
         visual.blendingMode = .withinWindow
@@ -1449,13 +1503,22 @@ struct LiquidGlassBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = nsView as? NSGlassEffectView {
             glass.cornerRadius = cornerRadius
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = interactive
-            }
-        } else if let visual = nsView as? NSVisualEffectView {
+            configureInteractive(glass)
+            return
+        }
+        #endif
+        if let visual = nsView as? NSVisualEffectView {
             visual.layer?.cornerRadius = cornerRadius
+        }
+    }
+
+    private func configureInteractive(_ view: NSView) {
+        // 新 SDK 的属性可选；旧 SDK 仅编译已存在的 AppKit API。
+        if #available(macOS 27.0, *), view.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+            view.setValue(interactive, forKey: "effectIsInteractive")
         }
     }
 }
@@ -1474,3 +1537,4 @@ private struct WindowDragArea: NSViewRepresentable {
         }
     }
 }
+

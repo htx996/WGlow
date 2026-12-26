@@ -21,6 +21,11 @@ struct MenuBarView: View {
             if let err = controller.globalError, !err.isEmpty {
                 errorBanner(err)
             }
+            if controller.isWaitingForResume {
+                Text("已暂停 · 等待解锁或实际键鼠操作后恢复")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             instancesSection
 
@@ -51,12 +56,12 @@ struct MenuBarView: View {
             Spacer()
             Button(action: { controller.toggleCapture() }) {
                 Label(
-                    controller.isCapturing ? "停止" : "开始",
-                    systemImage: controller.isCapturing ? "stop.fill" : "play.fill"
+                    (controller.isCapturing || controller.isWaitingForResume) ? "停止" : "开始",
+                    systemImage: (controller.isCapturing || controller.isWaitingForResume) ? "stop.fill" : "play.fill"
                 )
             }
             .buttonStyle(.borderedProminent)
-            .tint(controller.isCapturing ? .red : .accentColor)
+            .tint((controller.isCapturing || controller.isWaitingForResume) ? .red : .accentColor)
         }
     }
 
@@ -163,6 +168,19 @@ struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .lineLimit(2)
+            }
+            if inst.isEnabled && inst.backendKind == .wled && state.needsWLEDLiveTakeover {
+                Text("请先停止其他实时控制器，再清除旧实时模式。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await controller.takeOverWLEDAndStart(id: inst.id) }
+                } label: {
+                    Label("接管并启动", systemImage: "arrow.triangle.2.circlepath")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
             }
         }
         .padding(10)
@@ -401,3 +419,4 @@ struct MenuBarView: View {
 private extension Color {
     static let warmWhite = Color(red: 1.0, green: 0.78, blue: 0.48)
 }
+

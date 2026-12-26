@@ -10,6 +10,33 @@ public struct WLEDUDPSyncState: Equatable, Sendable {
     }
 }
 
+/// 原始接管状态；仅恢复 WGlow 改动的字段，不覆盖其他设备设置。
+public struct WLEDRealtimeState: Equatable, Sendable {
+    public let isOn: Bool
+    public let liveOverride: Int?
+    public let udpSync: WLEDUDPSyncState?
+    public let wasLive: Bool
+    public let liveMode: String?
+    public let liveSourceIP: String?
+
+    public init(isOn: Bool, liveOverride: Int?, udpSync: WLEDUDPSyncState?, wasLive: Bool,
+                liveMode: String? = nil, liveSourceIP: String? = nil) {
+        self.isOn = isOn
+        self.liveOverride = liveOverride
+        self.udpSync = udpSync
+        self.wasLive = wasLive
+        self.liveMode = liveMode
+        self.liveSourceIP = liveSourceIP
+    }
+}
+
+struct DDPFirstFrameEvidence: Equatable, Sendable {
+    let localSourceIP: String?
+    private let token = UUID()
+
+    init(localSourceIP: String?) { self.localSourceIP = localSourceIP }
+}
+
 public struct WLEDDeviceInfo: Equatable, Sendable {
     public let name: String
     public let version: String
@@ -61,12 +88,20 @@ public enum WLEDJSONError: LocalizedError {
     case invalidURL
     case httpError(Int)
     case decodingError(String)
+    case alreadyLive
+    case realtimeStillActive
+    case ddpNotConfirmed
+    case differentRealtimeSource
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL: return "WLED HTTP 地址无效"
         case .httpError(let code): return "WLED HTTP 错误: \(code)"
         case .decodingError(let msg): return "WLED 响应解析失败: \(msg)"
+        case .alreadyLive: return "WLED 已处于实时模式，可能是上次同步残留。"
+        case .realtimeStillActive: return "WLED 实时模式再次激活，请先停止其他实时信号源。"
+        case .ddpNotConfirmed: return "未确认 WLED 已进入 DDP 实时模式，未发送开灯命令。请检查接收设置与网络。"
+        case .differentRealtimeSource: return "WLED 正在接收其他实时信号，未发送开灯命令。"
         }
     }
 }
@@ -95,6 +130,85 @@ public final class WLEDJSONClient: @unchecked Sendable {
         return try Self.parseDeviceInfo(data: data)
     }
 
+    /// 只读取接管需要的字段，避免在缺失状态时猜测并覆盖灯带。
+    public func readRealtimeState(config: WLEDServerConfig) async throws -> WLEDRealtimeState {
+        guard let url = config.baseHTTPURL?.appendingPathComponent("json") else { throw WLEDJSONError.invalidURL }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw WLEDJSONError.httpError((response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        return try Self.parseRealtimeState(data: data)
+    }
+
+    static func parseRealtimeState(data: Data) throws -> WLEDRealtimeState {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let state = root["state"] as? [String: Any], let on = state["on"] as? Bool,
+              let info = root["info"] as? [String: Any], let live = info["live"] as? Bool else {
+            throw WLEDJSONError.decodingError("缺少设备电源或实时状态")
+        }
+        let udpn = state["udpn"] as? [String: Any]
+        let sync: WLEDUDPSyncState?
+        if let send = udpn?["send"] as? Bool, let recv = udpn?["recv"] as? Bool {
+            sync = WLEDUDPSyncState(send: send, recv: recv)
+        } else { sync = nil }
+        return WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue,
+                                 udpSync: sync, wasLive: live, liveMode: info["lm"] as? String,
+                                 liveSourceIP: info["lip"] as? String)
+    }
+
+    /// 只有明确授权的目标才允许退出旧实时模式。清除后短暂观察，避免与持续发帧的控制器争抢。
+    @MainActor
+    static func prepareRealtimeSnapshot(
+        allowTakeover: Bool,
+        read: () async throws -> WLEDRealtimeState,
+        clear: () async throws -> Void,
+        wait: () async throws -> Void,
+        checkCurrent: () throws -> Void
+    ) async throws -> WLEDRealtimeState {
+        let original = try await read()
+        try checkCurrent()
+        guard original.wasLive else { return original }
+        guard allowTakeover else { throw WLEDJSONError.alreadyLive }
+        try await clear()
+        try checkCurrent()
+        try await wait()
+        try checkCurrent()
+        let afterClear = try await read()
+        try checkCurrent()
+        guard !afterClear.wasLive else { throw WLEDJSONError.realtimeStillActive }
+        return afterClear
+    }
+
+    /// 仅清除实时模式，不修改设备电源、同步设置、亮度或预设。
+    public static func clearRealtimeModePayload() -> [String: Any] { ["live": false] }
+
+    @MainActor
+    public func prepareRealtimeSnapshot(
+        config: WLEDServerConfig,
+        allowTakeover: Bool,
+        checkCurrent: () throws -> Void
+    ) async throws -> WLEDRealtimeState {
+        try await Self.prepareRealtimeSnapshot(
+            allowTakeover: allowTakeover,
+            read: { try await self.readRealtimeState(config: config) },
+            clear: { try await self.setState(Self.clearRealtimeModePayload(), config: config) },
+            wait: { try await Task.sleep(nanoseconds: 750_000_000) },
+            checkCurrent: checkCurrent
+        )
+    }
+
+    public static func releaseLiveStreamPayload(original: WLEDRealtimeState, power: WLEDReleasePower = .restorePreviousPower) -> [String: Any] {
+        var payload: [String: Any] = ["live": false, "on": power.finalPower(previous: original.isOn), "lor": original.liveOverride ?? 0]
+        if power == .turnOff { payload["tt"] = 0 }
+        if let sync = original.udpSync { payload["udpn"] = ["send": sync.send, "recv": sync.recv] }
+        return payload
+    }
+
+    public func releaseLiveStream(original: WLEDRealtimeState, config: WLEDServerConfig, power: WLEDReleasePower = .restorePreviousPower) async throws {
+        try await setState(Self.releaseLiveStreamPayload(original: original, power: power), config: config)
+    }
+
     public func setState(_ payload: [String: Any], config: WLEDServerConfig) async throws {
         guard let url = config.baseHTTPURL?.appendingPathComponent("json/state") else {
             throw WLEDJSONError.invalidURL
@@ -104,10 +218,14 @@ public final class WLEDJSONClient: @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (_, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw WLEDJSONError.httpError(code)
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (object["success"] as? Bool == false || object["error"] != nil) {
+            throw WLEDJSONError.decodingError("设备拒绝状态修改")
         }
     }
 
@@ -140,13 +258,9 @@ public final class WLEDJSONClient: @unchecked Sendable {
         ], config: config)
     }
 
-    /// 生成与 `hyperion.ng` `LedDeviceWled.cpp` 对齐的接管实时流 JSON 载荷。
+    /// 准备 DDP 接收：既不提前开灯显示旧预设，也不发送无限期 live:true。
     public static func resumeLiveStreamPayload(disableUDPSync: Bool = true) -> [String: Any] {
-        var payload: [String: Any] = [
-            "on": true,
-            "lor": 0,
-            "live": true
-        ]
+        var payload: [String: Any] = ["lor": 0]
         if disableUDPSync {
             // 对齐 hyperion.ng：串流期间临时关闭 UDP 同步收发，避免与 Home Assistant / 其他 WLED 冲突抢占
             payload["udpn"] = ["send": false, "recv": false]
@@ -154,9 +268,66 @@ public final class WLEDJSONClient: @unchecked Sendable {
         return payload
     }
 
-    /// 恢复接受实时 DDP 流（清除特效/纯色覆盖，显式置位 `live: true` 并临时关闭 `udpn`）。
+    /// 恢复接受实时 DDP 流；由 DDP 帧触发实时模式和固件配置的超时。
     public func resumeLiveStream(config: WLEDServerConfig, disableUDPSync: Bool = true) async throws {
         try await setState(Self.resumeLiveStreamPayload(disableUDPSync: disableUDPSync), config: config)
+    }
+
+    /// Logical power-on is safe only after the device itself reports DDP active.
+    static func confirmedDDPPowerPayload() -> [String: Any] { ["on": true, "tt": 0] }
+
+    @MainActor
+    static func confirmDDPAndEnablePower(
+        attempts: Int = 16,
+        sentFrame: () -> DDPFirstFrameEvidence?,
+        read: () async throws -> WLEDRealtimeState,
+        powerOn: () async throws -> Void,
+        wait: () async throws -> Void,
+        checkCurrent: () throws -> Void
+    ) async throws {
+        for attempt in 0..<max(0, attempts) {
+            try checkCurrent()
+            if let evidence = sentFrame() {
+                let state = try await read()
+                try checkCurrent()
+                // A reconnect can invalidate the local-send evidence while a GET is in flight.
+                if sentFrame() == evidence, state.wasLive {
+                    if let mode = state.liveMode, !mode.isEmpty, mode.caseInsensitiveCompare("DDP") != .orderedSame {
+                        throw WLEDJSONError.differentRealtimeSource
+                    }
+                    if state.liveMode?.caseInsensitiveCompare("DDP") == .orderedSame {
+                        if let local = evidence.localSourceIP, let remote = state.liveSourceIP,
+                           !remote.isEmpty, remote != "0.0.0.0",
+                           local.caseInsensitiveCompare(remote) != .orderedSame {
+                            throw WLEDJSONError.differentRealtimeSource
+                        }
+                        if (state.liveOverride ?? 0) == 0 {
+                            try checkCurrent()
+                            if !state.isOn { try await powerOn() }
+                            try checkCurrent()
+                            return
+                        }
+                    }
+                }
+            }
+            if attempt + 1 < attempts { try await wait() }
+        }
+        throw WLEDJSONError.ddpNotConfirmed
+    }
+
+    @MainActor
+    func confirmDDPAndEnablePower(
+        config: WLEDServerConfig,
+        sentFrame: () -> DDPFirstFrameEvidence?,
+        checkCurrent: () throws -> Void
+    ) async throws {
+        try await Self.confirmDDPAndEnablePower(
+            sentFrame: sentFrame,
+            read: { try await self.readRealtimeState(config: config) },
+            powerOn: { try await self.setState(Self.confirmedDDPPowerPayload(), config: config) },
+            wait: { try await Task.sleep(nanoseconds: 200_000_000) },
+            checkCurrent: checkCurrent
+        )
     }
 
     // MARK: - Parser (exposed internally for unit tests)
@@ -207,3 +378,4 @@ public final class WLEDJSONClient: @unchecked Sendable {
         )
     }
 }
+

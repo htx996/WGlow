@@ -848,11 +848,11 @@ struct HyperionCoreTests {
         gate.reset()
         #expect(gate.shouldSend(frameB, now: 10.6) == true) // reset forces resend
 
-        // Verify Hyperion.ng-aligned resumeLiveStream JSON payload
+        // DDP owns its finite realtime timeout; JSON must not pin live:true.
         let payload = WLEDJSONClient.resumeLiveStreamPayload()
-        #expect(payload["on"] as? Bool == true)
+        #expect(payload["on"] == nil)
         #expect(payload["lor"] as? Int == 0)
-        #expect(payload["live"] as? Bool == true)
+        #expect(payload["live"] == nil)
         let udpn = payload["udpn"] as? [String: Bool]
         #expect(udpn?["send"] == false && udpn?["recv"] == false)
 
@@ -873,3 +873,4 @@ struct HyperionCoreTests {
         #expect(second.hasData == true && second.didChange == false)
     }
 }
+
