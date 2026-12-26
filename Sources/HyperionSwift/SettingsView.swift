@@ -841,23 +841,39 @@ struct SettingsView: View {
 
     // MARK: - Tab 4: Capture & BlackBorder
 
+    private func displayPicker(index: Int) -> some View {
+        let capture = controller.config.instances[index].capture
+        let current = capture.resolvedDisplay(in: controller.displays, allowLegacyFallback: false)
+        let automatic = capture.displayID == nil && capture.displayUUID == nil
+        let selection = automatic ? "main" : current.map { String($0.id) } ?? "missing"
+        return Picker("目标显示器", selection: Binding(
+            get: { selection },
+            set: { value in
+                guard value != "missing" else { return }
+                let display = controller.displays.first { String($0.id) == value }
+                guard value == "main" || display != nil else { return }
+                controller.config.instances[index].capture.selectDisplay(display)
+                if controller.displayWaitMessage != nil {
+                    Task { await controller.restartCapture() }
+                }
+            }
+        )) {
+            Text("自动跟随主显示器").tag("main")
+            if selection == "missing" {
+                let fallback = capture.displayUUID == nil && controller.displays.count == 1
+                Text(fallback ? "旧编号（单屏时跟随主屏）" : "已选显示器未连接").tag("missing")
+            }
+            ForEach(controller.displays) { d in
+                Text(d.displayName).tag(String(d.id))
+            }
+        }
+    }
+
     private func captureTab(index: Int) -> some View {
         Form {
             Section("ScreenCaptureKit 采集（同参数多实例共享同一路流）") {
                 HStack {
-                    if controller.displays.isEmpty {
-                        Text("未检测到显示器（请确认已授权屏幕录制）")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Picker("目标显示器", selection: Binding(
-                            get: { controller.config.instances[index].capture.displayID ?? controller.displays.first?.id ?? 0 },
-                            set: { controller.config.instances[index].capture.displayID = $0 }
-                        )) {
-                            ForEach(controller.displays) { d in
-                                Text(d.displayName).tag(d.id)
-                            }
-                        }
-                    }
+                    displayPicker(index: index)
                     Button("刷新") {
                         Task { await controller.refreshDisplays() }
                     }

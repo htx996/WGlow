@@ -128,3 +128,77 @@ struct CapturePowerPolicyTests {
         #expect(!gate.pendingResume)
     }
 }
+
+@Suite("Display selection at login")
+struct DisplaySelectionCoverage {
+    let primary = DisplayInfo(id: 1, width: 2560, height: 1440, isMain: true, uuid: UUID())
+    let other = DisplayInfo(id: 6, width: 1920, height: 1080, isMain: false, uuid: UUID())
+
+    @Test func oldSingleDisplayNumberAfterBoot() throws {
+        let old = CaptureConfig(displayID: 2)
+        let bytes = try JSONEncoder().encode(old)
+        let restored = try JSONDecoder().decode(CaptureConfig.self, from: bytes)
+        #expect(restored.resolvedDisplay(in: [primary]) == primary)
+        #expect(restored.resolvedDisplay(in: []) == nil)
+        #expect(restored.resolvedDisplay(in: [primary,other]) == nil)
+        #expect(restored.resolvedDisplay(in: [primary], allowLegacyFallback: false) == nil)
+        #expect(restored.displayID == 2)
+    }
+
+    @Test func explicitSelectionSurvivesRenumberingAndIDReuse() throws {
+        var config = AppConfig()
+        config.instances[0].capture.selectDisplay(other)
+        let imported = try AppConfig.importJSONData(config.exportJSONData())
+        var target = imported.instances[0].capture
+        let moved = DisplayInfo(id: 9, width: 1280, height: 720, isMain: false, uuid: other.uuid)
+        let replacement = DisplayInfo(id: 6, width: 1920, height: 1080, isMain: true, uuid: UUID())
+        #expect(target.resolvedDisplay(in: [replacement,moved]) == moved)
+        #expect(target.resolvedDisplay(in: [replacement]) == nil)
+        #expect(target.resolvedDisplay(in: [primary]) == nil)
+        target.selectDisplay(nil)
+        #expect(target.displayID == nil && target.displayUUID == nil)
+        #expect(target.resolvedDisplay(in: [moved,replacement]) == replacement)
+    }
+
+    @Test func legacyExactMatchAndAutomaticMain() {
+        #expect(CaptureConfig(displayID: 6).resolvedDisplay(in: [primary,other]) == other)
+        #expect(CaptureConfig().resolvedDisplay(in: [other,primary]) == primary)
+        #expect(CaptureConfig().resolvedDisplay(in: []) == nil)
+        #expect(CaptureConfig().resolvedDisplay(in: [other]) == nil)
+    }
+
+    @Test func loginEnumeratesNoDisplaysThenNewMain() {
+        var old = LEDInstanceConfig()
+        old.capture.displayID = 2
+        let empty = CaptureDisplayPlan(instances: [old], displays: [])
+        #expect(empty.targets.isEmpty && empty.missing == [old.id])
+        let ready = CaptureDisplayPlan(instances: [old], displays: [primary])
+        #expect(ready.targets[old.id] == primary && ready.missing.isEmpty)
+    }
+
+    @Test func multipleTargetsCannotCollapseOntoOnlyRemainingScreen() {
+        var first = LEDInstanceConfig()
+        var second = LEDInstanceConfig()
+        first.capture.displayID = 1
+        second.capture.displayID = 2
+        let partial = CaptureDisplayPlan(instances: [first,second], displays: [primary])
+        #expect(partial.targets == [first.id: primary])
+        #expect(partial.missing == [second.id])
+        first.isEnabled = false
+        let single = CaptureDisplayPlan(instances: [first,second], displays: [primary])
+        #expect(single.targets == [second.id: primary])
+        #expect(single.missing.isEmpty)
+    }
+
+    @Test func missingUUIDDoesNotAffectOtherRunningTargets() {
+        var fixed = LEDInstanceConfig()
+        fixed.capture.selectDisplay(other)
+        let automatic = LEDInstanceConfig()
+        let plan = CaptureDisplayPlan(instances: [fixed,automatic], displays: [primary])
+        #expect(plan.missing == [fixed.id])
+        #expect(plan.targets[automatic.id] == primary)
+        let reconnected = CaptureDisplayPlan(instances: [fixed,automatic], displays: [other,primary])
+        #expect(reconnected.targets[fixed.id] == other)
+        #expect(reconnected.missing.isEmpty)
+    }
+}

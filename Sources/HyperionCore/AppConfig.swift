@@ -332,8 +332,9 @@ public struct CaptureConfig: Codable, Equatable, Sendable {
     /// 旧配置缺省使用 SDR；HDR 需主动开启。
     public var dynamicRange: CaptureDynamicRangeMode?
     public var adaptiveHDR: Bool?
-    /// nil 表示默认主显示器
+    /// Both nil means follow the current main display. Older backups only stored the session ID.
     public var displayID: UInt32?
+    public var displayUUID: UUID?
     public var targetWidth: Int
     public var targetHeight: Int
     public var maxFPS: Int

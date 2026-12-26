@@ -445,7 +445,9 @@ public final class AppController: ObservableObject {
 
     private var wledLeases: [UUID: WLEDLease] = [:]
     private var lifecycleTask: Task<Void, Never>?
-    private var captureRequested = false
+    @Published public private(set) var captureRequested = false
+    @Published public private(set) var displayWaitMessage: String?
+    private var displayWaitTask: Task<Void, Never>?
     private var lifecycleGeneration: UInt64 = 0
     private var requestedReleasePower: WLEDReleasePower = .turnOff
     private var recoveryTask: Task<Void, Never>?
@@ -463,8 +465,13 @@ public final class AppController: ObservableObject {
     private var resumeTask: Task<Void, Never>?
     private var isShuttingDown = false
 
-    public init() {
-        self.config = AppConfig.load()
+    public convenience init() {
+        self.init(config: AppConfig.load(), recoveryStore: nil)
+    }
+
+    init(config: AppConfig, recoveryStore: WLEDRecoveryStore?) {
+        self.config = config
+        self.journal = recoveryStore
         if self.config.selectedInstanceID == nil {
             self.config.selectedInstanceID = self.config.instances.first?.id
         }
@@ -475,10 +482,6 @@ public final class AppController: ObservableObject {
         if session.onConsole == false { powerGate.observe(.inactiveSession(true), input: []) }
         powerGate.observe(.displaySleep(CGDisplayIsAsleep(CGMainDisplayID()) != 0), input: [])
         updateStatsTimerState()
-
-        Task { [weak self] in
-            await self?.refreshDisplays()
-        }
     }
 
     /// 由 AppDelegate 在回调绑定完成后调用，确保启动自动运行及权限弹窗顺序正确。
@@ -486,11 +489,13 @@ public final class AppController: ObservableObject {
         let generation = lifecycleGeneration
         Task { [weak self] in
             guard let self else { return }
-            await self.refreshDisplays()
             guard self.lifecycleGeneration == generation else { return }
             if self.config.autoStartCaptureOnLaunch {
                 await self.startCapture()
+                if self.displays.isEmpty && !self.captureRequested { await self.refreshDisplays() }
             } else {
+                await self.refreshDisplays()
+                guard self.lifecycleGeneration == generation else { return }
                 await self.retryWLEDRecovery()
             }
         }
@@ -543,12 +548,11 @@ public final class AppController: ObservableObject {
 
     public func addInstance(kind: OutputBackendKind = .wled) {
         let count = config.instances.count + 1
-        var inst = LEDInstanceConfig(
+        let inst = LEDInstanceConfig(
             name: kind == .wled ? "WLED 灯带 #\(count)" : "Hyperion #\(count)",
             isEnabled: true,
             backendKind: kind
         )
-        inst.capture.displayID = displays.first?.id
         config.instances.append(inst)
         config.selectedInstanceID = inst.id
     }
@@ -729,7 +733,7 @@ public final class AppController: ObservableObject {
             layout.leftCount = n - 2 * horizontal - vertical
             layout.startOffset = 0
         }
-        var inst = LEDInstanceConfig(
+        let inst = LEDInstanceConfig(
             name: device.name.isEmpty ? "WLED 灯带 #\(count)" : device.name,
             isEnabled: true,
             backendKind: .wled,
@@ -740,7 +744,6 @@ public final class AppController: ObservableObject {
                 layout: layout
             )
         )
-        inst.capture.displayID = displays.first?.id
         config.instances.append(inst)
         config.selectedInstanceID = inst.id
         dismissAddWLEDSheet()
@@ -903,6 +906,9 @@ public final class AppController: ObservableObject {
         let generation = lifecycleGeneration
         recoveryTask?.cancel()
         recoveryTask = nil
+        displayWaitTask?.cancel()
+        displayWaitTask = nil
+        displayWaitMessage = nil
         if !automatic { recoveryDelay = 1 }
         let previous = lifecycleTask
         let writes = Array(manualWrites.values)
@@ -958,9 +964,16 @@ public final class AppController: ObservableObject {
             return
         }
 
-        await refreshDisplays()
+        // Resolve each instance before acquiring any device. During login the first
+        // ScreenCaptureKit enumeration can be empty, and numeric IDs can change.
+        let snapshot = try? await ScreenCaptureManager.Snapshot()
         guard lifecycleGeneration == generation else { return }
-        let fallbackDisplayID = displays.first?.id ?? CGMainDisplayID()
+        displays = snapshot?.displays ?? []
+        let plan = CaptureDisplayPlan(instances: enabledInstances, displays: displays)
+        guard let snapshot, !plan.targets.isEmpty else {
+            waitForDisplays(plan.missing, generation: generation)
+            return
+        }
 
         statsLock.withLock {
             capturedCountWindow = 0
@@ -978,6 +991,7 @@ public final class AppController: ObservableObject {
         let syncOutputs = enabledInstances.filter { $0.backendKind == .wled }.count > 1
         for inst in enabledInstances {
             guard lifecycleGeneration == generation else { return }
+            guard let resolvedID = plan.targets[inst.id]?.id else { continue }
             updateRuntime(id: inst.id) { $0.needsWLEDLiveTakeover = false }
             if inst.backendKind == .wled {
                 // 不自动抢占其他实时控制器；未完成恢复的旧接管也不能覆盖。
@@ -1086,16 +1100,13 @@ public final class AppController: ObservableObject {
             runners[inst.id] = runner
 
             // 按采集参数签名分组，共享同一路 SCStream
-            let resolvedID = inst.capture.displayID ?? fallbackDisplayID
             let sig = StreamSignature(config: inst.capture, resolvedDisplayID: resolvedID)
             let group: SharedStreamGroup
             if let existing = groups[sig] {
                 existing.memberInstanceIDs.append(inst.id)
                 group = existing
             } else {
-                var capCfg = inst.capture
-                capCfg.displayID = resolvedID
-                let created = SharedStreamGroup(signature: sig, captureConfig: capCfg)
+                let created = SharedStreamGroup(signature: sig, captureConfig: inst.capture)
                 created.memberInstanceIDs = [inst.id]
                 groups[sig] = created
                 group = created
@@ -1142,7 +1153,8 @@ public final class AppController: ObservableObject {
             }
 
             do {
-                try await group.captureManager.start(config: group.captureConfig)
+                try await group.captureManager.start(config: group.captureConfig, snapshot: snapshot,
+                                                     resolvedID: group.signature.displayID)
                 guard lifecycleGeneration == generation else { return }
                 startedCount += 1
             } catch {
@@ -1242,12 +1254,55 @@ public final class AppController: ObservableObject {
                 globalError = enabledInstances.compactMap { state(for: $0.id).lastError }.first
                     ?? "未能启动任何输出。请检查设备状态与网络。"
             }
-            captureRequested = false
+            captureRequested = !plan.missing.isEmpty
         } else {
             if recoveryTask == nil { recoveryDelay = 1 }
             if !failedIDs.isEmpty { globalError = "部分 WLED 输出未确认实时接收，其他输出仍在运行。" }
             for inst in enabledInstances where runners[inst.id] != nil {
                 Task { [weak self] in await self?.refreshDeviceInfo(for: inst.id) }
+            }
+        }
+        if !plan.missing.isEmpty && recoveryTask == nil {
+            waitForDisplays(plan.missing, generation: generation)
+        }
+    }
+
+    private func waitForDisplays(_ ids: Set<UUID>, generation: UInt64) {
+        guard !ids.isEmpty, captureRequested, lifecycleGeneration == generation else { return }
+        let names = config.instances.filter { ids.contains($0.id) }.map(\.name).joined(separator: "、")
+        displayWaitMessage = displays.isEmpty
+            ? "正在等待系统提供可采集的显示器，将自动重试。"
+            : "\(names) 正在等待目标显示器。可在「采集与黑边」重新选择。"
+        for id in ids {
+            updateRuntime(id: id) {
+                $0.lastError = nil
+                $0.needsWLEDLiveTakeover = false
+                $0.status = .disconnected
+            }
+        }
+        displayWaitTask = Task { @MainActor [weak self] in
+            var seconds: UInt64 = 1
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) }
+                catch { return }
+                seconds = min(seconds * 2, 15)
+                guard let self, self.lifecycleGeneration == generation, self.captureRequested,
+                      !self.isShuttingDown else { return }
+                guard ScreenCaptureManager.hasScreenCapturePermission() else {
+                    self.hasPermission = false
+                    self.displayWaitMessage = nil
+                    self.captureRequested = self.isCapturing
+                    self.globalError = ScreenCaptureError.permissionDenied.localizedDescription
+                    return
+                }
+                guard let list = try? await ScreenCaptureManager.listDisplays() else { continue }
+                guard !Task.isCancelled, self.lifecycleGeneration == generation, self.captureRequested else { return }
+                if self.displays != list { self.displays = list }
+                let plan = CaptureDisplayPlan(instances: self.config.instances, displays: list)
+                guard ids.contains(where: { plan.targets[$0] != nil }) else { continue }
+                self.displayWaitTask = nil
+                await self.requestCapture(true, automatic: true)
+                return
             }
         }
     }
@@ -1634,9 +1689,7 @@ public final class AppController: ObservableObject {
     public func refreshDisplays() async {
         hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
         guard hasPermission else { return }
-        if let list = try? await ScreenCaptureManager.listDisplays() {
-            displays = list
-        }
+        displays = (try? await ScreenCaptureManager.listDisplays()) ?? []
     }
 
     public func requestPermissionAndOpenSettings() {

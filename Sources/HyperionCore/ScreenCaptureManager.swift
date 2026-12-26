@@ -3,16 +3,75 @@ import ScreenCaptureKit
 import CoreMedia
 import CoreVideo
 import CoreGraphics
+import ColorSync
 
 public struct DisplayInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: UInt32
     public let width: Int
     public let height: Int
     public let isMain: Bool
+    public let uuid: UUID?
+
+    init(id: UInt32, width: Int, height: Int, isMain: Bool, uuid: UUID? = nil) {
+        self.id = id
+        self.width = width
+        self.height = height
+        self.isMain = isMain
+        self.uuid = uuid
+    }
+
+    fileprivate init(_ display: SCDisplay, main: UInt32) {
+        let uuid = CGDisplayCreateUUIDFromDisplayID(display.displayID)?.takeRetainedValue()
+        self.init(id: display.displayID, width: display.width, height: display.height, isMain: display.displayID == main,
+                  uuid: uuid.flatMap { UUID(uuidString: CFUUIDCreateString(nil, $0) as String) })
+    }
 
     public var displayName: String {
         let tag = isMain ? "（主屏）" : ""
         return "显示器 #\(id) \(width)×\(height)\(tag)"
+    }
+}
+
+extension CaptureConfig {
+    public mutating func selectDisplay(_ display: DisplayInfo?) {
+        displayID = display?.id
+        displayUUID = display?.uuid
+    }
+
+    /// Never fall back from an explicitly selected UUID to a recycled numeric ID.
+    public func resolvedDisplay(in available: [DisplayInfo], allowLegacyFallback: Bool = true) -> DisplayInfo? {
+        if let displayUUID {
+            let matches = available.filter { $0.uuid == displayUUID }
+            return matches.count == 1 ? matches.first : nil
+        }
+        guard let displayID else { return available.first(where: \.isMain) }
+        if let exact = available.first(where: { $0.id == displayID }) { return exact }
+        guard allowLegacyFallback, available.count == 1, available[0].isMain else { return nil }
+        return available[0]
+    }
+}
+
+/// Resolve all outputs against the same ScreenCaptureKit enumeration. A missing
+/// screen must not redirect two distinct saved targets to the same physical display.
+struct CaptureDisplayPlan {
+    let targets: [UUID: DisplayInfo]
+    let missing: Set<UUID>
+
+    init(instances: [LEDInstanceConfig], displays: [DisplayInfo]) {
+        let enabled = instances.filter(\.isEnabled)
+        let legacyOnly = enabled.allSatisfy { $0.capture.displayUUID == nil && $0.capture.displayID != nil }
+        let singleTarget = legacyOnly && Set(enabled.compactMap { $0.capture.displayID }).count == 1
+        var targets = [UUID: DisplayInfo]()
+        var missing = Set<UUID>()
+        for inst in enabled {
+            if let screen = inst.capture.resolvedDisplay(in: displays, allowLegacyFallback: singleTarget) {
+                targets[inst.id] = screen
+            } else {
+                missing.insert(inst.id)
+            }
+        }
+        self.targets = targets
+        self.missing = missing
     }
 }
 
@@ -83,42 +142,44 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         CGRequestScreenCaptureAccess()
     }
 
-    public static func listDisplays() async throws -> [DisplayInfo] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let mainID = CGMainDisplayID()
-        return content.displays.map { d in
-            DisplayInfo(id: d.displayID, width: d.width, height: d.height, isMain: d.displayID == mainID)
-        }.sorted { a, b in
-            if a.isMain != b.isMain { return a.isMain }
-            return a.id < b.id
+    struct Snapshot {
+        let displays: [DisplayInfo]
+        private let screens: [SCDisplay]
+
+        init() async throws {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let mainID = CGMainDisplayID()
+            screens = content.displays.filter { $0.displayID != 0 && $0.width > 0 && $0.height > 0 }
+            displays = screens.map { DisplayInfo($0, main: mainID) }.sorted { a, b in
+                if a.isMain != b.isMain { return a.isMain }
+                return a.id < b.id
+            }
         }
+
+        func screen(for id: UInt32) -> SCDisplay? { screens.first { $0.displayID == id } }
+    }
+
+    public static func listDisplays() async throws -> [DisplayInfo] {
+        try await Snapshot().displays
     }
 
     public func start(config: CaptureConfig) async throws {
         await stop()
-
         guard Self.hasScreenCapturePermission() else {
             Self.requestScreenCapturePermission()
             throw ScreenCaptureError.permissionDenied
         }
+        let snapshot: Snapshot
+        do { snapshot = try await Snapshot() }
+        catch { throw ScreenCaptureError.streamStartFailed(error.localizedDescription) }
+        guard let target = config.resolvedDisplay(in: snapshot.displays) else { throw ScreenCaptureError.displayNotFound }
+        try await start(config: config, snapshot: snapshot, resolvedID: target.id)
+    }
 
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            throw ScreenCaptureError.streamStartFailed(error.localizedDescription)
-        }
-
-        let mainID = CGMainDisplayID()
-        let selectedDisplay: SCDisplay?
-        if let targetID = config.displayID {
-            selectedDisplay = content.displays.first { $0.displayID == targetID }
-        } else {
-            selectedDisplay = content.displays.first { $0.displayID == mainID }
-                ?? content.displays.first
-        }
-
-        guard let display = selectedDisplay else {
+    func start(config: CaptureConfig, snapshot: Snapshot, resolvedID: UInt32) async throws {
+        if stream != nil { await stop() }
+        guard Self.hasScreenCapturePermission() else { throw ScreenCaptureError.permissionDenied }
+        guard let display = snapshot.screen(for: resolvedID), CGDisplayIsOnline(resolvedID) != 0 else {
             throw ScreenCaptureError.displayNotFound
         }
 

@@ -359,7 +359,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
 
         let statusText: String
-        if controller.isCapturing {
+        if let message = controller.displayWaitMessage {
+            statusText = message
+        } else if controller.isCapturing {
             let enabledCount = controller.config.instances.filter(\.isEnabled).count
             statusText = String(format: "%d 个实例同步中 · %.0f fps", enabledCount, controller.captureFPS)
         } else {
