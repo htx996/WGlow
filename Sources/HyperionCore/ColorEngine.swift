@@ -111,6 +111,14 @@ public final class SmoothingEngine: @unchecked Sendable {
         converged = false
     }
 
+    /// 首次可发送的屏幕帧直接作为平滑基准，不从断线前或尚未输出的暗色帧渐变。
+    @discardableResult
+    func prime(_ rgbBytes: [UInt8], now: TimeInterval, config: SmoothingConfig, into out: inout [UInt8]) -> Bool {
+        reset()
+        setTarget(rgbBytes)
+        return step(now: now, config: config, into: &out).hasData
+    }
+
     public func setTarget(_ rgbBytes: [UInt8]) {
         if target.count != rgbBytes.count {
             target = rgbBytes.map(Double.init)

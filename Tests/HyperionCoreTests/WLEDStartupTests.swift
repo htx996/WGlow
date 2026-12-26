@@ -23,6 +23,37 @@ struct WLEDStartupTests {
         #expect(power["live"] == nil && power["seg"] == nil && power["bri"] == nil)
     }
 
+    @Test("First visible frame primes both smoothing modes without a startup brightness ramp")
+    func initialBrightness() {
+        for mode in SmoothingMode.allCases {
+            let engine = SmoothingEngine()
+            let config = SmoothingConfig(enabled: true, timeMs: 140, minOutputValue: 5, mode: mode)
+            var output: [UInt8] = []
+
+            // An old or not-yet-sent dark frame must not become the visible startup baseline.
+            engine.setTarget([10, 20, 30])
+            _ = engine.step(now: 1, config: config, into: &output)
+            engine.setTarget([60, 100, 150])
+            _ = engine.step(now: 1.02, config: config, into: &output)
+            let first: [UInt8] = [180, 3, 240]
+            let expected: [UInt8] = [180, 0, 240]
+
+            #expect(engine.prime(first, now: 2, config: config, into: &output))
+            #expect(output == expected)
+            for tick in 1...10 {
+                let result = engine.step(now: 2 + Double(tick) * 0.02, config: config, into: &output)
+                #expect(result.hasData && !result.didChange)
+                #expect(output == expected)
+            }
+
+            // Real screen changes still use the configured normal smoothing.
+            engine.setTarget([20, 0, 40])
+            _ = engine.step(now: 2.22, config: config, into: &output)
+            #expect(output[0] > 20 && output[0] < 180)
+            #expect(output[2] > 40 && output[2] < 240)
+        }
+    }
+
     @Test("No locally completed first frame means no HTTP power-on")
     @MainActor
     func noLocalFrame() async throws {

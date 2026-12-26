@@ -727,6 +727,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
 
     private var outputTimer: DispatchSourceTimer?
     private var latestRGB: [UInt8] = []
+    // 仅网络队列使用；与 HTTP 确认所需的异步 UDP 完成证据分开。
+    private var hasQueuedInitialScreenFrame = false
     private var reconnectWork: DispatchWorkItem?
     private var reconnectDelay: TimeInterval = 1
     private var sequence: UInt8 = 1
@@ -794,6 +796,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         stopTimer()
         connection?.cancel()
         frameGate.reset()
+        hasQueuedInitialScreenFrame = false
         paramLock.withLock { startupEvidence = nil }
         let conn = NWConnection(host: NWEndpoint.Host(server.host), port: port, using: .udp)
         connection = conn
@@ -805,10 +808,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
                 self.reconnectDelay = 1
                 self.onStatusChanged?(.connected(detail: "UDP 本地就绪 \(server.host):\(server.ddpPort)"))
                 self.startTimer()
-                // If the first capture arrived before UDP became ready, do not wait for the keepalive timer.
-                if !self.pausedForOverride && !self.latestRGB.isEmpty {
-                    self.sendRGB(self.latestRGB, force: true)
-                }
+                // 即使画面先于 UDP 就绪，也从同一个最新屏幕帧初始化输出和平滑状态。
+                self.sendInitialScreenFrameIfReady()
             case .failed(let error), .waiting(let error):
                 self.recoverUDP(reason: error.localizedDescription)
             default: break
@@ -821,6 +822,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         guard isRunning, connection != nil else { return }
         connection?.cancel()
         connection = nil
+        hasQueuedInitialScreenFrame = false
         paramLock.withLock { startupEvidence = nil }
         stopTimer()
         onStatusChanged?(.failed(reason))
@@ -856,13 +858,17 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.frameGate.reset()
             if layoutChanged || calibrationChanged {
                 self.latestRGB.removeAll()
+                self.hasQueuedInitialScreenFrame = false
                 self.smoothingEngine.reset()
             }
 
             let freqChanged = abs(self.smoothingConfig.updateFrequencyHz - smoothing.updateFrequencyHz) > 0.5
             let enabledChanged = self.smoothingConfig.enabled != smoothing.enabled
             self.smoothingConfig = smoothing
-            if enabledChanged { self.smoothingEngine.reset() }
+            if enabledChanged {
+                self.hasQueuedInitialScreenFrame = false
+                self.smoothingEngine.reset()
+            }
 
             if self.isRunning, self.connection?.state == .ready, (freqChanged || enabledChanged) {
                 self.startTimer()
@@ -876,6 +882,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             guard let self else { return }
             self.pausedForOverride = paused
             self.frameGate.reset()
+            self.hasQueuedInitialScreenFrame = false
             self.latestRGB.removeAll()
             self.smoothingEngine.reset()
             self.paramLock.withLock {
@@ -1023,6 +1030,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         isRunning = false
         pausedForOverride = false
         frameGate.reset()
+        hasQueuedInitialScreenFrame = false
         latestRGB.removeAll()
         paramLock.withLock {
             snapshotActive = false
@@ -1119,16 +1127,28 @@ public final class WLEDDirectClient: @unchecked Sendable {
         guard gotFrame, isRunning, !pausedForOverride, !consumeRGBScratch.isEmpty else { return }
 
         latestRGB = consumeRGBScratch
-        if smoothingConfig.enabled {
+        if !hasQueuedInitialScreenFrame {
+            // UDP 未就绪时只缓存最新画面；不要让未发送的帧提前推进平滑。
+            sendInitialScreenFrameIfReady()
+        } else if smoothingConfig.enabled {
             smoothingEngine.setTarget(consumeRGBScratch)
-            if sentFrameEvidence() == nil {
-                let (hasData, _) = smoothingEngine.step(now: ProcessInfo.processInfo.systemUptime,
-                    config: smoothingConfig, into: &smoothOutScratch)
-                if hasData { sendRGB(smoothOutScratch, force: false) }
-            }
         } else {
             sendRGB(consumeRGBScratch, force: false)
         }
+    }
+
+    private func sendInitialScreenFrameIfReady() {
+        guard isRunning, !pausedForOverride, !hasQueuedInitialScreenFrame,
+              connection?.state == .ready, !latestRGB.isEmpty else { return }
+
+        if smoothingConfig.enabled {
+            guard smoothingEngine.prime(latestRGB, now: ProcessInfo.processInfo.systemUptime,
+                                        config: smoothingConfig, into: &smoothOutScratch) else { return }
+            sendRGB(smoothOutScratch, force: true)
+        } else {
+            sendRGB(latestRGB, force: true)
+        }
+        hasQueuedInitialScreenFrame = true
     }
 
     public func submitFrame(rgbData: Data, width: Int, height: Int) {
@@ -1156,6 +1176,10 @@ public final class WLEDDirectClient: @unchecked Sendable {
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.pausedForOverride else { return }
+            if !self.hasQueuedInitialScreenFrame {
+                self.sendInitialScreenFrameIfReady()
+                return
+            }
             if !self.smoothingConfig.enabled {
                 self.sendRGB(self.latestRGB, force: false)
                 return
