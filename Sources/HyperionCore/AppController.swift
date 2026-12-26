@@ -310,6 +310,8 @@ public final class AppController: ObservableObject {
     private var discoveryTask: Task<Void, Never>?
     private var configSaveWorkItem: DispatchWorkItem?
     private var lastPushedWLEDParams: [UUID: PushedWLEDParams] = [:]
+    /// 接管 WLED 实时流前保存的原始 `udpn` 同步状态，停用/退出关灯时一并恢复。
+    private var savedWLEDUDPSync: [UUID: WLEDUDPSyncState] = [:]
 
     private let statsLock = NSLock()
     private var capturedCountWindow = 0
@@ -421,10 +423,11 @@ public final class AppController: ObservableObject {
             runners[id]?.stop()
             runners.removeValue(forKey: id)
             if inst.backendKind == .wled {
+                let restoreUDPN = savedWLEDUDPSync.removeValue(forKey: id)
                 let blackBytes = [UInt8](repeating: 0, count: max(1, inst.wled.layout.outputLEDCount) * 3)
                 WLEDDirectClient.sendOneShotPattern(server: inst.wled, rgbBytes: blackBytes)
                 Task { [weak self, wledJSONClient] in
-                    try? await wledJSONClient.setPower(on: false, config: inst.wled)
+                    try? await wledJSONClient.setPower(on: false, restoreUDPSync: restoreUDPN, config: inst.wled)
                     await self?.refreshDeviceInfo(for: id)
                 }
             }
@@ -484,6 +487,7 @@ public final class AppController: ObservableObject {
         runners[id]?.stop()
         runners.removeValue(forKey: id)
         lastPushedWLEDParams.removeValue(forKey: id)
+        savedWLEDUDPSync.removeValue(forKey: id)
         runtimeStates.removeValue(forKey: id)
 
         var nextConfig = config
@@ -884,11 +888,18 @@ public final class AppController: ObservableObject {
         if !startedAny {
             await stopCapture()
         } else {
-            // 确保被退出/锁屏关掉的 WLED 自动重新开灯并恢复接受实时流
+            // 确保被退出/锁屏关掉的 WLED 自动重新开灯、显式置位 live:true 并临时关闭 udpn（对齐 hyperion.ng）
             for inst in enabledInstances where inst.backendKind == .wled {
                 Task { [weak self] in
-                    try? await self?.wledJSONClient.resumeLiveStream(config: inst.wled)
-                    await self?.refreshDeviceInfo(for: inst.id)
+                    guard let self else { return }
+                    if self.savedWLEDUDPSync[inst.id] == nil,
+                       let before = try? await self.wledJSONClient.fetchDeviceInfo(config: inst.wled),
+                       let udpn = before.udpSync {
+                        self.savedWLEDUDPSync[inst.id] = udpn
+                    }
+                    guard self.isCapturing else { return }
+                    try? await self.wledJSONClient.resumeLiveStream(config: inst.wled)
+                    await self.refreshDeviceInfo(for: inst.id)
                 }
             }
             for inst in enabledInstances where inst.backendKind == .hyperion {
@@ -930,10 +941,11 @@ public final class AppController: ObservableObject {
 
         await withTaskGroup(of: Void.self) { group in
             for inst in wledInstances {
+                let restoreUDPN = savedWLEDUDPSync.removeValue(forKey: inst.id)
                 let blackBytes = [UInt8](repeating: 0, count: max(1, inst.wled.layout.outputLEDCount) * 3)
                 WLEDDirectClient.sendOneShotPattern(server: inst.wled, rgbBytes: blackBytes)
                 group.addTask { [wledJSONClient] in
-                    try? await wledJSONClient.setPower(on: false, config: inst.wled)
+                    try? await wledJSONClient.setPower(on: false, restoreUDPSync: restoreUDPN, config: inst.wled)
                 }
             }
         }

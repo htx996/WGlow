@@ -835,17 +835,26 @@ struct HyperionCoreTests {
 
     @Test("DDPFrameGate suppresses duplicate static frames and emits periodic keepalive")
     func ddpFrameGateAndPacketReuse() {
-        var gate = DDPFrameGate(keepAliveInterval: 1.2)
+        var gate = DDPFrameGate()
+        #expect(gate.keepAliveInterval == 0.5)
         let frameA: [UInt8] = [10, 20, 30, 40, 50, 60]
         let frameB: [UInt8] = [11, 20, 30, 40, 50, 60]
 
         #expect(gate.shouldSend(frameA, now: 10.0) == true)
         #expect(gate.shouldSend(frameA, now: 10.1) == false)
-        #expect(gate.shouldSend(frameA, now: 11.19) == false)
-        #expect(gate.shouldSend(frameA, now: 11.21) == true) // keepalive fired
-        #expect(gate.shouldSend(frameB, now: 11.25) == true) // content changed
+        #expect(gate.shouldSend(frameA, now: 10.49) == false)
+        #expect(gate.shouldSend(frameA, now: 10.51) == true) // keepalive fired
+        #expect(gate.shouldSend(frameB, now: 10.55) == true) // content changed
         gate.reset()
-        #expect(gate.shouldSend(frameB, now: 11.3) == true) // reset forces resend
+        #expect(gate.shouldSend(frameB, now: 10.6) == true) // reset forces resend
+
+        // Verify Hyperion.ng-aligned resumeLiveStream JSON payload
+        let payload = WLEDJSONClient.resumeLiveStreamPayload()
+        #expect(payload["on"] as? Bool == true)
+        #expect(payload["lor"] as? Int == 0)
+        #expect(payload["live"] as? Bool == true)
+        let udpn = payload["udpn"] as? [String: Bool]
+        #expect(udpn?["send"] == false && udpn?["recv"] == false)
 
         // Reusable writePacket matches buildPackets byte-for-byte
         let built = WLEDDDPProtocol.buildPackets(rgbBytes: frameA, sequence: 7)

@@ -686,7 +686,7 @@ public struct DDPFrameGate: Sendable {
     private var lastSentRGB: [UInt8] = []
     private var lastSentTime: TimeInterval = -.infinity
 
-    public init(keepAliveInterval: TimeInterval = 1.2) {
+    public init(keepAliveInterval: TimeInterval = 0.5) {
         self.keepAliveInterval = keepAliveInterval
     }
 
@@ -747,7 +747,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var consumeRGBScratch: [UInt8] = []
     private var smoothOutScratch: [UInt8] = []
     private var packetScratch = Data()
-    private var frameGate = DDPFrameGate(keepAliveInterval: 1.2)
+    private var frameGate = DDPFrameGate(keepAliveInterval: 0.5)
 
     public var onStatusChanged: ((ConnectionStatus) -> Void)?
     public var onFrameSent: (() -> Void)?

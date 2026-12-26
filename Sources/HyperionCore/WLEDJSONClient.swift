@@ -1,5 +1,15 @@
 import Foundation
 
+public struct WLEDUDPSyncState: Equatable, Sendable {
+    public let send: Bool
+    public let recv: Bool
+
+    public init(send: Bool, recv: Bool) {
+        self.send = send
+        self.recv = recv
+    }
+}
+
 public struct WLEDDeviceInfo: Equatable, Sendable {
     public let name: String
     public let version: String
@@ -9,6 +19,7 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
     public let currentEffectID: Int
     public let isLiveActive: Bool
     public let liveSource: String?
+    public let udpSync: WLEDUDPSyncState?
     public let effects: [WLEDEffectItem]
 
     public init(
@@ -20,6 +31,7 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
         currentEffectID: Int,
         isLiveActive: Bool,
         liveSource: String?,
+        udpSync: WLEDUDPSyncState? = nil,
         effects: [WLEDEffectItem]
     ) {
         self.name = name
@@ -30,6 +42,7 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
         self.currentEffectID = currentEffectID
         self.isLiveActive = isLiveActive
         self.liveSource = liveSource
+        self.udpSync = udpSync
         self.effects = effects
     }
 }
@@ -98,8 +111,12 @@ public final class WLEDJSONClient: @unchecked Sendable {
         }
     }
 
-    public func setPower(on: Bool, config: WLEDServerConfig) async throws {
-        try await setState(["on": on], config: config)
+    public func setPower(on: Bool, restoreUDPSync: WLEDUDPSyncState? = nil, config: WLEDServerConfig) async throws {
+        var payload: [String: Any] = ["on": on]
+        if let udpn = restoreUDPSync {
+            payload["udpn"] = ["send": udpn.send, "recv": udpn.recv]
+        }
+        try await setState(payload, config: config)
     }
 
     public func setBrightness(_ brightness: Int, config: WLEDServerConfig) async throws {
@@ -123,12 +140,23 @@ public final class WLEDJSONClient: @unchecked Sendable {
         ], config: config)
     }
 
-    /// 恢复接受实时 DDP 流（清除特效/纯色覆盖）。
-    public func resumeLiveStream(config: WLEDServerConfig) async throws {
-        try await setState([
+    /// 生成与 `hyperion.ng` `LedDeviceWled.cpp` 对齐的接管实时流 JSON 载荷。
+    public static func resumeLiveStreamPayload(disableUDPSync: Bool = true) -> [String: Any] {
+        var payload: [String: Any] = [
             "on": true,
-            "lor": 0
-        ], config: config)
+            "lor": 0,
+            "live": true
+        ]
+        if disableUDPSync {
+            // 对齐 hyperion.ng：串流期间临时关闭 UDP 同步收发，避免与 Home Assistant / 其他 WLED 冲突抢占
+            payload["udpn"] = ["send": false, "recv": false]
+        }
+        return payload
+    }
+
+    /// 恢复接受实时 DDP 流（清除特效/纯色覆盖，显式置位 `live: true` 并临时关闭 `udpn`）。
+    public func resumeLiveStream(config: WLEDServerConfig, disableUDPSync: Bool = true) async throws {
+        try await setState(Self.resumeLiveStreamPayload(disableUDPSync: disableUDPSync), config: config)
     }
 
     // MARK: - Parser (exposed internally for unit tests)
@@ -151,6 +179,15 @@ public final class WLEDJSONClient: @unchecked Sendable {
         let currentEffectID = (segs.first?["fx"] as? NSNumber)?.intValue ?? 0
         let isLiveActive = (info["live"] as? Bool) ?? false
         let liveSource = info["lm"] as? String
+        let udpSync: WLEDUDPSyncState?
+        if let udpn = state["udpn"] as? [String: Any] {
+            udpSync = WLEDUDPSyncState(
+                send: (udpn["send"] as? Bool) ?? false,
+                recv: (udpn["recv"] as? Bool) ?? false
+            )
+        } else {
+            udpSync = nil
+        }
 
         let effects = effectNames.enumerated().map { idx, label in
             WLEDEffectItem(id: idx, name: label)
@@ -165,6 +202,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
             currentEffectID: currentEffectID,
             isLiveActive: isLiveActive,
             liveSource: liveSource,
+            udpSync: udpSync,
             effects: effects
         )
     }
