@@ -1447,15 +1447,15 @@ struct LiquidGlassBackground: NSViewRepresentable {
     var interactive: Bool = false
 
     func makeNSView(context: Context) -> NSView {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = cornerRadius
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = interactive
-            }
+            configureInteractive(glass)
             return glass
         }
+        #endif
         let visual = NSVisualEffectView()
         visual.material = .hudWindow
         visual.blendingMode = .withinWindow
@@ -1467,13 +1467,22 @@ struct LiquidGlassBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = nsView as? NSGlassEffectView {
             glass.cornerRadius = cornerRadius
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = interactive
-            }
-        } else if let visual = nsView as? NSVisualEffectView {
+            configureInteractive(glass)
+            return
+        }
+        #endif
+        if let visual = nsView as? NSVisualEffectView {
             visual.layer?.cornerRadius = cornerRadius
+        }
+    }
+
+    private func configureInteractive(_ view: NSView) {
+        // 新 SDK 的属性可选；旧 SDK 仅编译已存在的 AppKit API。
+        if #available(macOS 27.0, *), view.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+            view.setValue(interactive, forKey: "effectIsInteractive")
         }
     }
 }
