@@ -164,6 +164,19 @@ struct MenuBarView: View {
                     .foregroundStyle(.red)
                     .lineLimit(2)
             }
+            if inst.isEnabled && inst.backendKind == .wled && state.needsWLEDLiveTakeover {
+                Text("请先停止其他实时控制器，再清除旧实时模式。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await controller.takeOverWLEDAndStart(id: inst.id) }
+                } label: {
+                    Label("接管并启动", systemImage: "arrow.triangle.2.circlepath")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
@@ -401,3 +414,4 @@ struct MenuBarView: View {
 private extension Color {
     static let warmWhite = Color(red: 1.0, green: 0.78, blue: 0.48)
 }
+

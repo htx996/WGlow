@@ -14,6 +14,7 @@ public struct InstanceRuntimeState: Equatable, Sendable {
     public var wledInfo: WLEDDeviceInfo?
     public var hyperionInfo: HyperionServerInfo?
     public var lastError: String?
+    public var needsWLEDLiveTakeover = false
 
     public init() {}
 }
@@ -733,8 +734,16 @@ public final class AppController: ObservableObject {
     public func stopCapture() async { await requestCapture(false) }
     public func restartCapture() async { await requestCapture(true) }
 
+    /// 用户明确授权一次，仅针对点击时的实例及设备配置。
+    public func takeOverWLEDAndStart(id: UUID) async {
+        guard lifecycleTask == nil,
+              state(for: id).needsWLEDLiveTakeover,
+              let inst = config.instances.first(where: { $0.id == id && $0.isEnabled && $0.backendKind == .wled }) else { return }
+        await requestCapture(true, takeover: (id: id, server: inst.wled))
+    }
+
     /// 生命周期请求串行化。旧任务若发生 await 重入，不得覆盖新请求。
-    private func requestCapture(_ running: Bool, automatic: Bool = false) async {
+    private func requestCapture(_ running: Bool, automatic: Bool = false, takeover: (id: UUID, server: WLEDServerConfig)? = nil) async {
         captureRequested = running
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
@@ -747,14 +756,14 @@ public final class AppController: ObservableObject {
             guard let self, self.lifecycleGeneration == generation else { return }
             await self.stopCaptureInternal()
             guard self.lifecycleGeneration == generation, running else { return }
-            await self.startCaptureInternal(generation: generation)
+            await self.startCaptureInternal(generation: generation, takeover: takeover)
         }
         lifecycleTask = task
         await task.value
         if lifecycleGeneration == generation { lifecycleTask = nil }
     }
 
-    private func startCaptureInternal(generation: UInt64) async {
+    private func startCaptureInternal(generation: UInt64, takeover: (id: UUID, server: WLEDServerConfig)?) async {
         if wledLeases.isEmpty { globalError = nil }
         do { try config.validate() } catch {
             globalError = error.localizedDescription
@@ -803,8 +812,9 @@ public final class AppController: ObservableObject {
 
         for inst in enabledInstances {
             guard lifecycleGeneration == generation else { return }
+            updateRuntime(id: inst.id) { $0.needsWLEDLiveTakeover = false }
             if inst.backendKind == .wled {
-                // 不抢占其他实时控制器；未完成恢复的旧接管也不能覆盖。
+                // 不自动抢占其他实时控制器；未完成恢复的旧接管也不能覆盖。
                 let unresolved = wledLeases.values.contains { lease in
                     lease.server.host.caseInsensitiveCompare(inst.wled.host) == .orderedSame &&
                     lease.server.httpPort == inst.wled.httpPort
@@ -814,14 +824,32 @@ public final class AppController: ObservableObject {
                     continue
                 }
                 do {
-                    let original = try await wledJSONClient.readRealtimeState(config: inst.wled)
+                    let explicitlyAuthorized = takeover?.id == inst.id && takeover?.server == inst.wled
+                    let original = try await wledJSONClient.prepareRealtimeSnapshot(
+                        config: inst.wled, allowTakeover: explicitlyAuthorized,
+                        checkCurrent: {
+                            guard self.lifecycleGeneration == generation,
+                                  self.config.instances.contains(where: {
+                                      $0.id == inst.id && $0.isEnabled && $0.backendKind == .wled && $0.wled == inst.wled
+                                  }) else { throw CancellationError() }
+                        }
+                    )
                     guard lifecycleGeneration == generation else { return }
-                    guard !original.wasLive else { throw WLEDJSONError.alreadyLive }
                     wledLeases[inst.id] = WLEDLease(server: inst.wled, original: original)
                     try await wledJSONClient.resumeLiveStream(config: inst.wled, disableUDPSync: original.udpSync != nil)
                     guard lifecycleGeneration == generation else { return }
                 } catch {
-                    updateRuntime(id: inst.id) { $0.lastError = error.localizedDescription; $0.status = .failed(error.localizedDescription) }
+                    guard lifecycleGeneration == generation else { return }
+                    updateRuntime(id: inst.id) {
+                        $0.lastError = error.localizedDescription
+                        $0.status = .failed(error.localizedDescription)
+                        if let wledError = error as? WLEDJSONError {
+                            switch wledError {
+                            case .alreadyLive, .realtimeStillActive: $0.needsWLEDLiveTakeover = true
+                            default: break
+                            }
+                        }
+                    }
                     await releaseWLEDLease(id: inst.id)
                     continue
                 }
@@ -959,7 +987,11 @@ public final class AppController: ObservableObject {
         if !failedIDs.isEmpty {
             scheduleCaptureRecovery(reason: globalError ?? "采集组启动失败")
         } else if startedCount == 0 {
-            globalError = "未能启动任何输出。请检查设备状态与网络。"
+            if enabledInstances.contains(where: { state(for: $0.id).needsWLEDLiveTakeover }) {
+                globalError = "WLED 实时模式冲突，请停止其他实时源或手动接管。"
+            } else {
+                globalError = "未能启动任何输出。请检查设备状态与网络。"
+            }
             captureRequested = false
         } else {
             if recoveryTask == nil { recoveryDelay = 1 }
@@ -1280,7 +1312,7 @@ public final class AppController: ObservableObject {
                 let info = try await wledJSONClient.fetchDeviceInfo(config: inst.wled)
                 updateRuntime(id: id) {
                     $0.wledInfo = info
-                    $0.lastError = nil
+                    if !$0.needsWLEDLiveTakeover { $0.lastError = nil }
                 }
             } catch {
                 updateRuntime(id: id) {
@@ -1365,7 +1397,9 @@ public final class AppController: ObservableObject {
         guard let inst = config.instances.first(where: { $0.id == id }) else { return }
         if inst.backendKind == .wled {
             guard let lease = wledLeases[id], let client = runners[id]?.wledClient else {
-                updateRuntime(id: id) { $0.lastError = "请先开启屏幕同步。" }
+                updateRuntime(id: id) {
+                    if !$0.needsWLEDLiveTakeover { $0.lastError = "请先开启屏幕同步。" }
+                }
                 return
             }
             do {

@@ -910,6 +910,15 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.red)
                 }
+                if inst.isEnabled && inst.backendKind == .wled && st.needsWLEDLiveTakeover {
+                    Text("请先停止其他实时控制器，再清除旧实时模式。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Button("接管并启动") {
+                        Task { await controller.takeOverWLEDAndStart(id: inst.id) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
 
             if inst.backendKind == .wled {

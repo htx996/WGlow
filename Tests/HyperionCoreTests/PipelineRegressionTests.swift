@@ -87,6 +87,95 @@ struct PipelineRegressionTests {
         }
     }
 
+    @Test("DDP preparation never creates an infinite JSON live lock")
+    func finiteDDPTimeout() {
+        let preparation = WLEDJSONClient.resumeLiveStreamPayload()
+        #expect(preparation["live"] == nil)
+        #expect(preparation["on"] as? Bool == true)
+        #expect(preparation["lor"] as? Int == 0)
+        #expect(WLEDJSONClient.resumeLiveStreamPayload(disableUDPSync: false)["udpn"] == nil)
+        let clear = WLEDJSONClient.clearRealtimeModePayload()
+        #expect(clear.count == 1)
+        #expect(clear["live"] as? Bool == false)
+    }
+
+    @Test("Ordinary startup refuses existing live mode without modifying WLED")
+    @MainActor
+    func ordinaryStartupDoesNotClearLive() async throws {
+        let live = WLEDRealtimeState(isOn: true, liveOverride: 0, udpSync: nil, wasLive: true)
+        var operations: [String] = []
+        do {
+            _ = try await WLEDJSONClient.prepareRealtimeSnapshot(
+                allowTakeover: false,
+                read: { operations.append("read"); return live },
+                clear: { operations.append("clear") },
+                wait: { operations.append("wait") },
+                checkCurrent: {}
+            )
+            Issue.record("Expected alreadyLive")
+        } catch WLEDJSONError.alreadyLive {}
+        #expect(operations == ["read"])
+    }
+
+    @Test("Explicit takeover clears stale realtime mode and snapshots the resulting state")
+    @MainActor
+    func recoverStaleLock() async throws {
+        let live = WLEDRealtimeState(isOn: true, liveOverride: 2, udpSync: nil, wasLive: true)
+        let inactive = WLEDRealtimeState(isOn: false, liveOverride: 0,
+            udpSync: WLEDUDPSyncState(send: true, recv: false), wasLive: false)
+        var operations: [String] = []
+        var reads = 0
+        let restored = try await WLEDJSONClient.prepareRealtimeSnapshot(
+            allowTakeover: true,
+            read: { operations.append("read"); reads += 1; return reads == 1 ? live : inactive },
+            clear: { operations.append("clear") },
+            wait: { operations.append("wait") },
+            checkCurrent: {}
+        )
+        #expect(operations == ["read", "clear", "wait", "read"])
+        #expect(restored == inactive)
+        let restore = WLEDJSONClient.releaseLiveStreamPayload(original: restored)
+        #expect(restore["on"] as? Bool == false)
+        #expect((restore["udpn"] as? [String: Bool]) == ["send": true, "recv": false])
+    }
+
+    @Test("Takeover declines when a realtime sender immediately returns")
+    @MainActor
+    func refuseRecurringLive() async throws {
+        let live = WLEDRealtimeState(isOn: true, liveOverride: 0, udpSync: nil, wasLive: true)
+        var clears = 0
+        do {
+            _ = try await WLEDJSONClient.prepareRealtimeSnapshot(
+                allowTakeover: true,
+                read: { live },
+                clear: { clears += 1 },
+                wait: {},
+                checkCurrent: {}
+            )
+            Issue.record("Expected realtimeStillActive")
+        } catch WLEDJSONError.realtimeStillActive {}
+        #expect(clears == 1)
+    }
+
+    @Test("Inactive WLED needs no takeover and cancelled requests cannot clear live mode")
+    @MainActor
+    func noUnnecessaryOrCancelledTakeover() async throws {
+        let inactive = WLEDRealtimeState(isOn: true, liveOverride: 0, udpSync: nil, wasLive: false)
+        let active = WLEDRealtimeState(isOn: true, liveOverride: 0, udpSync: nil, wasLive: true)
+        var clears = 0
+        let original = try await WLEDJSONClient.prepareRealtimeSnapshot(
+            allowTakeover: true, read: { inactive }, clear: { clears += 1 },
+            wait: {}, checkCurrent: {})
+        #expect(original == inactive)
+        do {
+            _ = try await WLEDJSONClient.prepareRealtimeSnapshot(
+                allowTakeover: true, read: { active }, clear: { clears += 1 },
+                wait: {}, checkCurrent: { throw CancellationError() })
+            Issue.record("Expected cancellation")
+        } catch is CancellationError {}
+        #expect(clears == 0)
+    }
+
     @Test("Optional new sampling and smoothing fields survive JSON round trip")
     func optionsRoundTrip() throws {
         var inst = LEDInstanceConfig()

@@ -77,13 +77,15 @@ public enum WLEDJSONError: LocalizedError {
     case httpError(Int)
     case decodingError(String)
     case alreadyLive
+    case realtimeStillActive
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL: return "WLED HTTP 地址无效"
         case .httpError(let code): return "WLED HTTP 错误: \(code)"
         case .decodingError(let msg): return "WLED 响应解析失败: \(msg)"
-        case .alreadyLive: return "WLED 正由其他实时信号控制，未接管。"
+        case .alreadyLive: return "WLED 已处于实时模式，可能是上次同步残留。"
+        case .realtimeStillActive: return "WLED 实时模式再次激活，请先停止其他实时信号源。"
         }
     }
 }
@@ -134,6 +136,47 @@ public final class WLEDJSONClient: @unchecked Sendable {
             sync = WLEDUDPSyncState(send: send, recv: recv)
         } else { sync = nil }
         return WLEDRealtimeState(isOn: on, liveOverride: (state["lor"] as? NSNumber)?.intValue, udpSync: sync, wasLive: live)
+    }
+
+    /// 只有明确授权的目标才允许退出旧实时模式。清除后短暂观察，避免与持续发帧的控制器争抢。
+    @MainActor
+    static func prepareRealtimeSnapshot(
+        allowTakeover: Bool,
+        read: () async throws -> WLEDRealtimeState,
+        clear: () async throws -> Void,
+        wait: () async throws -> Void,
+        checkCurrent: () throws -> Void
+    ) async throws -> WLEDRealtimeState {
+        let original = try await read()
+        try checkCurrent()
+        guard original.wasLive else { return original }
+        guard allowTakeover else { throw WLEDJSONError.alreadyLive }
+        try await clear()
+        try checkCurrent()
+        try await wait()
+        try checkCurrent()
+        let afterClear = try await read()
+        try checkCurrent()
+        guard !afterClear.wasLive else { throw WLEDJSONError.realtimeStillActive }
+        return afterClear
+    }
+
+    /// 仅清除实时模式，不修改设备电源、同步设置、亮度或预设。
+    public static func clearRealtimeModePayload() -> [String: Any] { ["live": false] }
+
+    @MainActor
+    public func prepareRealtimeSnapshot(
+        config: WLEDServerConfig,
+        allowTakeover: Bool,
+        checkCurrent: () throws -> Void
+    ) async throws -> WLEDRealtimeState {
+        try await Self.prepareRealtimeSnapshot(
+            allowTakeover: allowTakeover,
+            read: { try await self.readRealtimeState(config: config) },
+            clear: { try await self.setState(Self.clearRealtimeModePayload(), config: config) },
+            wait: { try await Task.sleep(nanoseconds: 750_000_000) },
+            checkCurrent: checkCurrent
+        )
     }
 
     public static func releaseLiveStreamPayload(original: WLEDRealtimeState) -> [String: Any] {
@@ -195,12 +238,11 @@ public final class WLEDJSONClient: @unchecked Sendable {
         ], config: config)
     }
 
-    /// 生成与 `hyperion.ng` `LedDeviceWled.cpp` 对齐的接管实时流 JSON 载荷。
+    /// 准备 DDP 接收：不发送 live:true（WLED 将其解释为无限期实时锁）。
     public static func resumeLiveStreamPayload(disableUDPSync: Bool = true) -> [String: Any] {
         var payload: [String: Any] = [
             "on": true,
-            "lor": 0,
-            "live": true
+            "lor": 0
         ]
         if disableUDPSync {
             // 对齐 hyperion.ng：串流期间临时关闭 UDP 同步收发，避免与 Home Assistant / 其他 WLED 冲突抢占
@@ -209,7 +251,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
         return payload
     }
 
-    /// 恢复接受实时 DDP 流（清除特效/纯色覆盖，显式置位 `live: true` 并临时关闭 `udpn`）。
+    /// 恢复接受实时 DDP 流；由 DDP 帧触发实时模式和固件配置的超时。
     public func resumeLiveStream(config: WLEDServerConfig, disableUDPSync: Bool = true) async throws {
         try await setState(Self.resumeLiveStreamPayload(disableUDPSync: disableUDPSync), config: config)
     }
