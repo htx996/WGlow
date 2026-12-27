@@ -3,11 +3,37 @@ import AppKit
 import UniformTypeIdentifiers
 import HyperionCore
 
+private struct SettingsFormHeight: ViewModifier {
+    let tab: Int
+    @Binding var height: CGFloat
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.onScrollGeometryChange(for: CGFloat.self) { geometry in
+                ceil(geometry.contentSize.height)
+            } action: { _, value in
+                if value > 0 { height = value }
+            }
+        } else {
+            // macOS 14 has no scroll geometry callback. Keep longer forms scrollable.
+            content.onChange(of: tab, initial: true) { _, page in
+                height = page == 4 ? WindowLayout.generalHeight - 52 : WindowLayout.settingsHeightLimit
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var controller: AppController
 
     var onDiagnostics: () -> Void = {}
     var onEffects: (UUID) -> Void = { _ in }
+    var onContentHeight: (CGFloat) -> Void = { _ in }
+    private final class PageSize: ObservableObject {
+        @Published var form: CGFloat = 0
+        @Published var footer: CGFloat = 0
+    }
+    @StateObject private var size = PageSize()
 
     private struct TabItem: Identifiable {
         let id: Int
@@ -48,14 +74,25 @@ struct SettingsView: View {
                             default: connectionTab(index: idx)
                             }
                         }
+                        .modifier(SettingsFormHeight(tab: activeTab, height: $size.form))
                         .transition(.opacity)
                     }
                     .feedback(for: activeTab)
                     .id(controller.config.instances[idx].id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if !controller.config.needsSetup || activeTab != 0 {
-                        settingsFooter(tab: activeTab)
+                    VStack(spacing: 0) {
+                        if !controller.config.needsSetup || activeTab != 0 {
+                            settingsFooter(tab: activeTab)
+                        }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { size.footer = $0 }
+                }
+                .task(id: size.form + size.footer) {
+                    guard size.form > 0 else { return }
+                    // Grouped forms refine their row estimates over several layout passes.
+                    do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                    onContentHeight(size.form + size.footer)
                 }
                 .toolbar {
                     ToolbarItem(placement: .principal) {

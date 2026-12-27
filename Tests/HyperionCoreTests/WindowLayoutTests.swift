@@ -26,6 +26,33 @@ struct WindowLayoutTests {
         #expect(restored.width == moved.width)
     }
 
+    @Test func generalSettingsCompactAndKeepToolbarAnchored() {
+        let screen = CGRect(x: -1920, y: 18, width: 1920, height: 1040)
+        let initial = WindowLayout.settingsFrame(visible: screen, preferredHeight: WindowLayout.generalHeight)
+        #expect(initial.width == 740 && initial.height == 504)
+        #expect(initial.midY == screen.midY && initial.midX == screen.midX)
+        var resized = initial
+        resized.size.width = 812
+        let expanded = WindowLayout.settingsFrame(visible: screen, current: resized, preferredHeight: 626.5)
+        #expect(expanded.height == 627)
+        #expect(expanded.maxY == resized.maxY && expanded.minX == resized.minX)
+        #expect(expanded.width == resized.width)
+        let collapsed = WindowLayout.settingsFrame(visible: screen, current: expanded, preferredHeight: 504)
+        #expect(collapsed == resized)
+    }
+
+    @Test func expandedFormsStayOnScreenAndCanScroll() {
+        let visible = CGRect(x: 0, y: 44, width: 1280, height: 606)
+        let nearDock = CGRect(x: 70, y: 62, width: 740, height: 503)
+        let full = WindowLayout.settingsFrame(visible: visible, current: nearDock, preferredHeight: 955)
+        #expect(full.minY == 56 && full.maxY == visible.maxY - 12)
+        #expect(full.width == nearDock.width && full.minX == nearDock.minX)
+        let large = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        #expect(WindowLayout.settingsFrame(visible: large, preferredHeight: 950).height == 694)
+        let manual = CGRect(x: 300, y: 100, width: 860, height: 820)
+        #expect(WindowLayout.settingsFrame(visible: large, current: manual) == manual)
+    }
+
     @Test func narrowPopoverLeavesRoomForSystemChrome() {
         let limit = WindowLayout.menuLimit(visible: CGRect(x: -320, y: 0, width: 320, height: 360))
         #expect(limit.width == 296)

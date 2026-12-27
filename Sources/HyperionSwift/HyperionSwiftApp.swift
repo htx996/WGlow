@@ -425,7 +425,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         let root = SettingsView(controller: controller,
             onDiagnostics: { [weak self] in self?.openDiagnostics() },
-            onEffects: { [weak self] id in self?.openEffects(id) })
+            onEffects: { [weak self] id in self?.openEffects(id) },
+            onContentHeight: { [weak self] height in self?.fitSettingsWindow(contentHeight: height) })
             .frame(minWidth: 640, minHeight: 360)
         let hosting = NSHostingController(rootView: WindowContent(activity: settingsActivity, content: root))
         let win = NSWindow(contentViewController: hosting)
@@ -434,7 +435,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.titleVisibility = .hidden
         win.toolbarStyle = .unified
         if let screen = statusItem?.button?.window?.screen ?? NSScreen.main {
-            win.setFrame(WindowLayout.settingsFrame(visible: screen.visibleFrame), display: false)
+            let initial: CGFloat? = controller.selectedSettingsTab == 4 ? WindowLayout.generalHeight : nil
+            win.setFrame(WindowLayout.settingsFrame(visible: screen.visibleFrame, preferredHeight: initial), display: false)
         }
         win.isReleasedWhenClosed = false
         win.delegate = self
@@ -445,11 +447,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func fitSettingsWindow() {
+    private func fitSettingsWindow(contentHeight: CGFloat? = nil) {
         guard let win = settingsWindow, !win.styleMask.contains(.fullScreen),
               let screen = win.screen ?? NSScreen.main else { return }
-        let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame)
-        if frame != win.frame { win.setFrame(frame, display: true) }
+        guard !win.inLiveResize else { return }
+        let chrome = win.frame.height - win.contentLayoutRect.height
+        let preferred = contentHeight.map { max(360, $0) + chrome }
+        let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame,
+                                               preferredHeight: preferred)
+        guard frame != win.frame else { return }
+        if contentHeight != nil && settingsActivity.visible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                win.animator().setFrame(frame, display: true)
+            }
+        } else {
+            win.setFrame(frame, display: true)
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
