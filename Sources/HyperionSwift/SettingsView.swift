@@ -579,12 +579,17 @@ struct SettingsView: View {
             }
 
             Section("灯珠数量与走向") {
-                HStack(spacing: 16) {
-                    labeledNumberField("上", value: $controller.config.instances[index].wled.layout.topCount)
-                    labeledNumberField("下", value: $controller.config.instances[index].wled.layout.bottomCount)
-                    labeledNumberField("左", value: $controller.config.instances[index].wled.layout.leftCount)
-                    labeledNumberField("右", value: $controller.config.instances[index].wled.layout.rightCount)
+                HStack(spacing: 8) {
+                    edgeCount("上边", color: .red, value: $controller.config.instances[index].wled.layout.topCount)
+                    Divider()
+                    edgeCount("下边", color: .blue, value: $controller.config.instances[index].wled.layout.bottomCount)
+                    Divider()
+                    edgeCount("左边", color: .yellow, value: $controller.config.instances[index].wled.layout.leftCount)
+                    Divider()
+                    edgeCount("右边", color: .green, value: $controller.config.instances[index].wled.layout.rightCount)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 4)
                 Picker("基准起点角落", selection: Binding(
                     get: { controller.config.instances[index].wled.layout.startCorner },
                     set: {
@@ -761,6 +766,21 @@ struct SettingsView: View {
         .padding(10)
         .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func edgeCount(_ title: String, color: Color, value: Binding<Int>) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+            Text(title).fixedSize()
+            EditableIntField(value: value, alignment: .center)
+                .frame(width: 52, height: 22)
+                .accessibilityLabel("\(title)灯珠数量")
+            Stepper("调整\(title)灯珠数量", value: value, in: 0...4096)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityValue("\(value.wrappedValue) 颗")
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func legendDot(_ color: Color, text: String, bordered: Bool = false) -> some View {
@@ -1271,6 +1291,7 @@ private struct EditableIntField: NSViewRepresentable {
     @Binding var value: Int
     var minValue: Int = 0
     var maxValue: Int = 4096
+    var alignment: NSTextAlignment = .right
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1278,7 +1299,7 @@ private struct EditableIntField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextField {
         let tf = NSTextField()
-        tf.alignment = .right
+        tf.alignment = alignment
         tf.bezelStyle = .roundedBezel
         tf.isBezeled = true
         tf.isEditable = true
