@@ -4,6 +4,61 @@ import Testing
 
 @Suite("WLED device presentation")
 struct DevicePresentationTests {
+    private func sampleInfo() throws -> WLEDDeviceInfo {
+        let segments: [[String: Any]] = [
+            ["id": 0, "start": 0, "stop": 15, "fx": 9, "on": true],
+            ["id": 3, "start": 15, "stop": 45, "fx": 0, "col": [[255, 190, 110, 0]]],
+            ["id": 5, "start": 45, "stop": 60, "fx": 0, "col": [[255, 190, 110]]],
+            ["id": 6, "start": 60, "stop": 90, "fx": 0, "on": false]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: ["state": ["on": true, "seg": segments], "info": [:]])
+        return try WLEDJSONClient.parseDeviceInfo(data: data)
+    }
+
+    @Test func shortcutsRequireConsistentTargetSegments() throws {
+        var info = try sampleInfo()
+        var config = WLEDServerConfig()
+        #expect(WLEDSelection(info: info, config: config)?.effect == 9)
+        config.segmentID = 3
+        #expect(WLEDSelection(info: info, config: config)?.effect == 0)
+        config.segments = [SegmentProfile(id: 3), SegmentProfile(id: 5)]
+        let selection = try #require(WLEDSelection(info: info, config: config))
+        #expect(selection.matchesColor(r: 255, g: 190, b: 110))
+        #expect(!selection.matchesColor(r: 255, g: 190, b: 111))
+        info.segments[2].color = [255, 190, 110, 1]
+        #expect(WLEDSelection(info: info, config: config)?.matchesColor(r: 255, g: 190, b: 110) == false)
+        for id in [0, 6, 8] {
+            config.segments = [SegmentProfile(id: 3), SegmentProfile(id: id)]
+            #expect(WLEDSelection(info: info, config: config) == nil)
+        }
+    }
+
+    @Test func shortcutsMatchRGBWCommandAndRejectIncompleteData() throws {
+        var info = try sampleInfo()
+        var config = WLEDServerConfig()
+        config.segmentID = 3
+        config.rgbw = true
+        config.whiteMix = 0.5
+        config.whiteGain = 1.5
+        #expect(config.solidChannels(r: 255, g: 190, b: 110) == [200, 135, 55, 83])
+        info.segments[1].color = [200, 135, 55, 83]
+        #expect(WLEDSelection(info: info, config: config)?.matchesColor(r: 255, g: 190, b: 110) == true)
+        for bad in [[200, 135, 55], [200, 135], [], nil] {
+            info.segments[1].color = bad
+            #expect(WLEDSelection(info: info, config: config)?.matchesColor(r: 255, g: 190, b: 110) == false)
+        }
+    }
+
+    @Test func inactiveOrStreamingDevicesHaveNoSelection() throws {
+        var info = try sampleInfo()
+        let config = WLEDServerConfig()
+        info.isOn = false
+        #expect(WLEDSelection(info: info, config: config) == nil)
+        info.isOn = true
+        info.isLiveActive = true
+        #expect(WLEDSelection(info: info, config: config) == nil)
+    }
+
     @Test func physicalSummaryIncludesActualCounts() {
         var layout = WLEDLayoutConfig()
         layout.topCount = 35

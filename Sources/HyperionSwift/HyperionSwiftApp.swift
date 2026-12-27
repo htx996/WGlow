@@ -5,11 +5,15 @@ import HyperionCore
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private let controller = AppController()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
-    private var menuBarHosting: NSHostingController<MenuBarView>?
+    private var menuBarHosting: NSHostingController<WindowContent<MenuBarView>>?
+    private let menuActivity = WindowActivity()
+    private let settingsActivity = WindowActivity()
+    private let effectsActivity = WindowActivity()
+    private var resizePending = false
     private var settingsWindow: NSWindow?
     private var diagnosticsWindow: NSWindow?
     private var effectsWindow: NSWindow?
@@ -177,14 +181,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 NSApp.terminate(nil)
             },
             onSizeChange: { [weak self] in
-                DispatchQueue.main.async { self?.resizePopover() }
+                guard let self, self.popover.isShown, !self.resizePending else { return }
+                self.resizePending = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.resizePending = false
+                    self?.resizePopover()
+                }
             }
         )
-        let hosting = NSHostingController(rootView: root)
+        let hosting = NSHostingController(rootView: WindowContent(activity: menuActivity, content: root))
         hosting.sizingOptions = []
         menuBarHosting = hosting
         popover.contentViewController = hosting
         popover.behavior = .transient
+        popover.delegate = self
+        NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+            .sink { [weak self] notification in
+                guard let self, self.popover.isShown,
+                      let window = self.menuBarHosting?.view.window,
+                      notification.object as? NSWindow === window else { return }
+                self.menuActivity.setVisible(window.occlusionState.contains(.visible))
+            }
+            .store(in: &cancellables)
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        menuActivity.setVisible(menuBarHosting?.view.window?.occlusionState.contains(.visible) == true)
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        menuActivity.setVisible(false)
     }
 
     private func observeCaptureStateForIcon() {
@@ -273,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let win = diagnosticsWindow {
             presentWindow(win)
-            updateDiagnosticsVisibility(win)
+            updateWindowVisibility(win)
         }
     }
 
@@ -281,26 +307,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         effectsSelection.id = id
         if effectsWindow == nil {
             effectsWindow = auxiliaryWindow("更多特效", content:
-                EffectsView(controller: controller, selection: effectsSelection))
+                WindowContent(activity: effectsActivity,
+                    content: EffectsView(controller: controller, selection: effectsSelection)))
         }
         if let win = effectsWindow { presentWindow(win) }
     }
 
-    private func updateDiagnosticsVisibility(_ win: NSWindow) {
-        controller.diagnostics.isVisible = win.isVisible && !win.isMiniaturized
-            && win.occlusionState.contains(.visible)
+    private func updateWindowVisibility(_ win: NSWindow, hiding: Bool = false) {
+        let visible = !hiding && win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        if win === diagnosticsWindow { controller.diagnostics.isVisible = visible }
+        if win === settingsWindow { settingsActivity.setVisible(visible) }
+        if win === effectsWindow { effectsActivity.setVisible(visible) }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        if let win = diagnosticsWindow, notification.object as? NSWindow === win {
-            updateDiagnosticsVisibility(win)
-        }
+        if let win = notification.object as? NSWindow { updateWindowVisibility(win) }
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
-        if let win = diagnosticsWindow, notification.object as? NSWindow === win {
-            controller.diagnostics.isVisible = false
-        }
+        if let win = notification.object as? NSWindow { updateWindowVisibility(win, hiding: true) }
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
@@ -309,9 +334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let win = notification.object as? NSWindow else { return }
+        updateWindowVisibility(win, hiding: true)
         if win === diagnosticsWindow {
             diagnosticsWindow = nil
-            controller.diagnostics.isVisible = false
         } else if win === effectsWindow {
             effectsWindow = nil
         }
@@ -320,6 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func showPopover(relativeTo button: NSStatusBarButton) {
         guard !popover.isShown else { return }
         controller.refreshCapturePermission()
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         resizePopover(forOpening: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
@@ -401,7 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onDiagnostics: { [weak self] in self?.openDiagnostics() },
             onEffects: { [weak self] id in self?.openEffects(id) })
             .frame(minWidth: 640, minHeight: 360)
-        let hosting = NSHostingController(rootView: root)
+        let hosting = NSHostingController(rootView: WindowContent(activity: settingsActivity, content: root))
         let win = NSWindow(contentViewController: hosting)
         win.title = "WGlow 设置"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]

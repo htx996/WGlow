@@ -4,6 +4,7 @@ import HyperionCore
 
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
+    @Environment(\.windowMotion) private var motion
     var onOpenApp: () -> Void = {}
     var onEffects: (UUID) -> Void = { _ in }
     var onQuit: () -> Void = { NSApp.terminate(nil) }
@@ -30,6 +31,7 @@ struct MenuBarView: View {
                 }
             }
         }
+        .onChange(of: controller.config.instances.contains(where: \.isEnabled)) { _, _ in onSizeChange() }
         .onChange(of: controller.config.instances.isEmpty) { _, _ in onSizeChange() }
         .padding(14)
         .frame(maxWidth: .infinity)
@@ -95,23 +97,26 @@ struct MenuBarView: View {
     }
 
     private var headerSection: some View {
-        HStack {
+        let stopping = controller.captureRequested || controller.isWaitingForResume
+        return HStack {
             HStack(spacing: 6) {
                 Text("WGlow")
                     .font(.headline)
                 Text(statusText)
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+                    .feedback(for: statusText)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Button(action: { controller.toggleCapture() }) {
-                Label(
-                    (controller.captureRequested || controller.isWaitingForResume) ? "停止" : "开始",
-                    systemImage: (controller.captureRequested || controller.isWaitingForResume) ? "stop.fill" : "play.fill"
-                )
+                Label(stopping ? "停止" : "开始", systemImage: stopping ? "stop.fill" : "play.fill")
+                    .contentTransition(.opacity)
+                    .feedback(for: stopping)
             }
             .buttonStyle(.borderedProminent)
-            .tint((controller.captureRequested || controller.isWaitingForResume) ? .red : .accentColor)
+            .tint(stopping ? .red : .accentColor)
         }
     }
 
@@ -132,8 +137,7 @@ struct MenuBarView: View {
             }
             .controlSize(.small)
         }
-        .padding(8)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 4)
     }
 
     private func errorBanner(_ text: String) -> some View {
@@ -142,16 +146,14 @@ struct MenuBarView: View {
         } icon: {
             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
         }
-        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var instancesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(controller.config.instances) { inst in
-                let st = controller.state(for: inst.id)
-                instanceRow(inst: inst, state: st)
+                if inst.id != controller.config.instances.first?.id { Divider() }
+                instanceRow(inst: inst, state: controller.state(for: inst.id))
             }
         }
     }
@@ -184,9 +186,12 @@ struct MenuBarView: View {
                     } label: {
                         Image(systemName: "power")
                             .foregroundStyle(info.isOn ? .green : .secondary)
+                            .feedback(for: info.isOn)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(info.isOn ? "关闭 WLED" : "打开 WLED")
+                    .accessibilityLabel("\(inst.name)电源")
+                    .accessibilityValue(info.isOn ? "已打开" : "已关闭")
+                    .accessibilityHint(info.isOn ? "关闭 WLED" : "打开 WLED")
                     .help(info.isOn ? "关闭 WLED" : "打开 WLED")
                 }
 
@@ -230,8 +235,8 @@ struct MenuBarView: View {
                 .controlSize(.small)
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
         .contextMenu {
             Button("刷新设备状态") { Task { await controller.refreshDeviceInfo(for: instID) } }
             Button("打开设备管理页") { controller.openWebUI(for: instID) }
@@ -266,12 +271,16 @@ struct MenuBarView: View {
         }
     }
 
-    private var hasEnabledWLED: Bool {
-        controller.config.instances.contains { $0.isEnabled && $0.backendKind == .wled }
-    }
-
     private var quickColorSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let enabled = controller.config.instances.filter(\.isEnabled)
+        let wled = enabled.filter { $0.backendKind == .wled }
+        let selections = wled.compactMap { controller.manualSelection(for: $0) }
+        let confirmed = !selections.isEmpty && selections.count == wled.count
+        let colors = confirmed && enabled.count == wled.count ? selections : []
+        let firstEffect = selections.first?.effect
+        let activeEffect = confirmed && selections.allSatisfy({ $0.effect == firstEffect }) ? firstEffect : nil
+
+        return VStack(alignment: .leading, spacing: 10) {
             // 纯色快捷条
             HStack(spacing: 8) {
                 Text("快捷纯色")
@@ -279,16 +288,16 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 HStack(spacing: 8) {
-                    colorDot(.warmWhite, rgb: (255, 190, 110), label: "暖白")
-                    colorDot(.red, rgb: (255, 40, 40), label: "红色")
-                    colorDot(.green, rgb: (40, 255, 80), label: "绿色")
-                    colorDot(.blue, rgb: (40, 120, 255), label: "蓝色")
-                    colorDot(.purple, rgb: (180, 50, 255), label: "紫色")
-                    colorDot(.black, rgb: (0, 0, 0), label: "纯黑 / 熄灭")
+                    colorDot(colors, .warmWhite, rgb: (255, 190, 110), label: "暖白")
+                    colorDot(colors, .red, rgb: (255, 40, 40), label: "红色")
+                    colorDot(colors, .green, rgb: (40, 255, 80), label: "绿色")
+                    colorDot(colors, .blue, rgb: (40, 120, 255), label: "蓝色")
+                    colorDot(colors, .purple, rgb: (180, 50, 255), label: "紫色")
+                    colorDot(colors, .black, rgb: (0, 0, 0), label: "纯黑 / 熄灭")
                 }
             }
 
-            if let device = controller.config.instances.first(where: { $0.isEnabled && $0.backendKind == .wled }) {
+            if let device = wled.first {
                 HStack {
                     Text("快捷特效").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     Spacer()
@@ -296,7 +305,9 @@ struct MenuBarView: View {
                         .buttonStyle(.link).controlSize(.small)
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                    ForEach(Self.quickEffects) { effect in effectTile(effect) }
+                    ForEach(Self.quickEffects) { effect in
+                        effectTile(effect, isActive: activeEffect == effect.id)
+                    }
                 }
             }
 
@@ -312,18 +323,13 @@ struct MenuBarView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .transition(.opacity.animation(motion ? .easeOut(duration: 0.16) : nil))
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in onSizeChange() }
     }
 
-    private func effectTile(_ effect: QuickEffect) -> some View {
-        let isActive = controller.config.instances.contains { inst in
-            let st = controller.state(for: inst.id)
-            return inst.isEnabled && inst.backendKind == .wled
-                && st.isPausedForOverride
-                && st.wledInfo?.currentEffectID == effect.id
-        }
+    private func effectTile(_ effect: QuickEffect, isActive: Bool) -> some View {
         return Button {
             Task {
                 for inst in controller.config.instances where inst.isEnabled && inst.backendKind == .wled {
@@ -336,17 +342,21 @@ struct MenuBarView: View {
             } icon: {
                 Image(systemName: isActive ? "checkmark" : effect.icon)
                     .foregroundStyle(isActive ? Color.accentColor : effect.color)
+                    .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                    .feedback(for: isActive)
             }
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
         .accessibilityAddTraits(isActive ? .isSelected : [])
-        .disabled(!hasEnabledWLED)
         .help("切换 WLED 特效：\(effect.title)")
     }
 
-    private func colorDot(_ color: Color, rgb: (Int, Int, Int), label: String) -> some View {
+    private func colorDot(_ selections: [WLEDSelection], _ color: Color, rgb: (Int, Int, Int), label: String) -> some View {
+        let selected = !selections.isEmpty && selections.allSatisfy {
+            $0.matchesColor(r: rgb.0, g: rgb.1, b: rgb.2)
+        }
         return Button {
             Task {
                 for inst in controller.config.instances where inst.isEnabled {
@@ -354,12 +364,18 @@ struct MenuBarView: View {
                 }
             }
         } label: {
-            Image(systemName: "circle.fill")
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(selected ? (rgb.1 >= 180 ? Color.black : Color.white) : color, color)
                 .font(.title2)
-                .foregroundStyle(color)
+                .overlay(Circle().strokeBorder(Color.secondary, lineWidth: 0.6))
+                .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                .feedback(for: selected)
+                .frame(width: 26, height: 26)
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(label)
     }
 

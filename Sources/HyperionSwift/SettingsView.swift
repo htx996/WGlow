@@ -38,15 +38,19 @@ struct SettingsView: View {
                     : 0
 
                 VStack(spacing: 0) {
-                    Group {
-                        switch activeTab {
-                        case 1: layoutTab(index: idx)
-                        case 2: colorAndSmoothingTab(index: idx)
-                        case 3: captureTab(index: idx)
-                        case 4: generalTab
-                        default: connectionTab(index: idx)
+                    ZStack {
+                        Group {
+                            switch activeTab {
+                            case 1: layoutTab(index: idx)
+                            case 2: colorAndSmoothingTab(index: idx)
+                            case 3: captureTab(index: idx)
+                            case 4: generalTab
+                            default: connectionTab(index: idx)
+                            }
                         }
+                        .transition(.opacity)
                     }
+                    .feedback(for: activeTab)
                     .id(controller.config.instances[idx].id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if !controller.config.needsSetup || activeTab != 0 {
@@ -57,7 +61,11 @@ struct SettingsView: View {
                     ToolbarItem(placement: .principal) {
                         Picker("设置分类", selection: Binding(
                             get: { activeTab },
-                            set: { controller.selectedSettingsTab = $0 }
+                            set: { next in
+                                guard next != activeTab else { return }
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                                controller.selectedSettingsTab = next
+                            }
                         )) {
                             ForEach(availableTabs) { item in
                                 Label(item.title, systemImage: item.icon).tag(item.id)
@@ -171,7 +179,7 @@ struct SettingsView: View {
                 Button(controller.captureRequested ? "停止" : "开始同步") {
                     controller.toggleCapture()
                 }
-                .buttonStyle(.borderedProminent)
+                .primaryActionStyle()
                 .disabled(!controller.hasPermission && !controller.captureRequested)
             }
         }
@@ -215,7 +223,7 @@ struct SettingsView: View {
                     Button(controller.captureRequested ? "应用并重启同步" : "开始同步") {
                         Task { await controller.restartCapture() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .primaryActionStyle()
                     .disabled(!controller.config.instances.contains(where: \.isEnabled))
                 }
             }
@@ -343,6 +351,7 @@ struct SettingsView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("重命名设备 \(inst.name)")
                         .help("重命名设备")
 
                         if canDelete {
@@ -353,11 +362,14 @@ struct SettingsView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("删除设备 \(inst.name)")
                             .help("删除设备")
                         }
                     }
                     .padding(.vertical, 3)
+                    .transition(.opacity)
                 }
+                .feedback(for: controller.config.instances.map(\.id))
 
                 HStack(spacing: 8) {
                     Button {
@@ -741,9 +753,7 @@ struct SettingsView: View {
                 }())
             }
         }
-        .padding(10)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
@@ -1319,6 +1329,8 @@ struct SettingsView: View {
 
 /// 点选屏幕上的位置，将第一颗未屏蔽的灯珠对齐到该位置。
 struct LEDLayoutPreview: View {
+    @Environment(\.windowMotion) private var motion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let layout: WLEDLayoutConfig
     let positions: [WLEDDDPProtocol.LEDPosition]
     let physIndices: [Int]
@@ -1342,8 +1354,8 @@ struct LEDLayoutPreview: View {
             ZStack {
                 // 屏幕框
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.secondary.opacity(0.10))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.45), lineWidth: 1.5))
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1.5))
                     .frame(width: rectW, height: rectH)
                     .position(x: x0 + rectW / 2, y: y0 + rectH / 2)
 
@@ -1369,6 +1381,8 @@ struct LEDLayoutPreview: View {
                     if let start = positions.first, !physIndices.isEmpty, !isCornerWizard {
                         Label("起点在\(start.screenDescription)", systemImage: "location.fill")
                             .font(.headline)
+                            .contentTransition(.numericText(value: Double(start.indexInEdge)))
+                            .feedback(for: start.screenDescription)
                     }
                     Text(statusHint)
                         .font(.callout)
@@ -1404,7 +1418,14 @@ struct LEDLayoutPreview: View {
                                         lineWidth: (isCursor || isStart) ? 1.8 : 0
                                     )
                             )
-                            .shadow(color: isCursor ? Color.white.opacity(0.9) : (isStart ? edgeColor(pos.edge).opacity(0.75) : .clear), radius: 4)
+                            .overlay {
+                                if isStart || isCursor {
+                                    Circle().strokeBorder(Color.primary, lineWidth: 1)
+                                        .padding(-2)
+                                        .transition(.opacity)
+                                }
+                            }
+                            .animation(motion ? .easeOut(duration: 0.16) : nil, value: isStart || isCursor)
                             .frame(width: horizontal ? min(22, slot) : 18, height: horizontal ? 18 : min(22, slot))
                             .contentShape(Rectangle())
                     }
@@ -1442,7 +1463,7 @@ struct LEDLayoutPreview: View {
 
     private func dotColor(pos: WLEDDDPProtocol.LEDPosition, isCursor: Bool, isBlacklisted: Bool) -> Color {
         if isCursor { return .white }
-        if isBlacklisted { return Color.secondary.opacity(0.18) }
+        if isBlacklisted { return reduceTransparency ? Color(nsColor: .disabledControlTextColor) : Color.secondary.opacity(0.18) }
         return edgeColor(pos.edge)
     }
 }
@@ -1477,6 +1498,8 @@ struct AddWLEDInstanceSheet: View {
                     Spacer()
                     if !controller.discoveredWLEDDevices.isEmpty {
                         Text("发现 \(controller.discoveredWLEDDevices.count) 台")
+                            .contentTransition(.numericText())
+                            .feedback(for: controller.discoveredWLEDDevices.count)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1493,54 +1516,41 @@ struct AddWLEDInstanceSheet: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 12)
                     } else {
-                        ScrollView {
-                            VStack(spacing: 6) {
-                                ForEach(controller.discoveredWLEDDevices) { device in
-                                    let exists = controller.existingWLEDInstance(host: device.host, ddpPort: device.ddpPort) != nil
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "light.strip.2")
-                                            .foregroundStyle(exists ? Color.secondary : Color.accentColor)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(device.name)
-                                                    .font(.body.weight(.medium))
-                                                    .foregroundStyle(exists ? .secondary : .primary)
-                                                if exists {
-                                                    Text("已添加")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 1)
-                                                        .background(Color.secondary.opacity(0.15))
-                                                        .clipShape(Capsule())
-                                                }
-                                            }
-                                            Text("\(device.host)  ·  \(device.ledCount > 0 ? "\(device.ledCount) 颗灯珠" : "灯珠未知")  ·  v\(device.version)")
-                                                .font(.caption.monospacedDigit())
+                        List(controller.discoveredWLEDDevices) { device in
+                            let exists = controller.existingWLEDInstance(host: device.host, ddpPort: device.ddpPort) != nil
+                            HStack(spacing: 10) {
+                                Image(systemName: "light.strip.2")
+                                    .foregroundStyle(exists ? Color.secondary : Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(device.name)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(exists ? .secondary : .primary)
+                                        if exists {
+                                            Label("已添加", systemImage: "checkmark.circle")
+                                                .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Spacer()
-                                        if !exists {
-                                            Button("添加") {
-                                                controller.addWLEDInstance(from: device)
-                                            }
-                                            .controlSize(.small)
-                                            .buttonStyle(.borderedProminent)
-                                        }
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(Color.secondary.opacity(0.08))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    Text("\(device.host)  ·  \(device.ledCount > 0 ? "\(device.ledCount) 颗灯珠" : "灯珠未知")  ·  v\(device.version)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !exists {
+                                    Button("添加") {
+                                        controller.addWLEDInstance(from: device)
+                                    }
+                                    .controlSize(.small)
+                                    .buttonStyle(.borderedProminent)
                                 }
                             }
-                            .padding(6)
+                            .padding(.vertical, 4)
                         }
+                        .listStyle(.inset)
                         .frame(height: 150)
                     }
                 }
-                .background(Color.secondary.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             Divider()
@@ -1670,7 +1680,7 @@ struct RenameInstanceSheet: View {
 
 struct WLEDEffectSection: View {
     let info: WLEDDeviceInfo
-    let manual: Bool
+    let selectedEffect: Int?
     let select: (Int) -> Void
     private final class Filter: ObservableObject {
         @Published var query = "" {
@@ -1717,7 +1727,7 @@ struct WLEDEffectSection: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 184), spacing: 6)], spacing: 6) {
                     ForEach(items) { effect in
-                        let selected = manual && info.currentEffectID == effect.id
+                        let selected = selectedEffect == effect.id
                         Button {
                             select(effect.id)
                         } label: {
@@ -1725,7 +1735,11 @@ struct WLEDEffectSection: View {
                                 Text("#\(effect.id)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                 Text(effect.name).lineLimit(2).multilineTextAlignment(.leading)
                                 Spacer(minLength: 0)
-                                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(.tint)
+                                    .opacity(selected ? 1 : 0)
+                                    .feedback(for: selected)
+                                    .accessibilityHidden(true)
                             }
                             .frame(maxWidth: .infinity)
                         }

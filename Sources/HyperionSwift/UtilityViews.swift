@@ -59,6 +59,18 @@ final class EffectsSelection: ObservableObject {
     @Published var id: UUID?
 }
 
+@MainActor
+extension AppController {
+    func manualSelection(for device: LEDInstanceConfig) -> WLEDSelection? {
+        let runtime = state(for: device.id)
+        guard device.backendKind == .wled, locatingInstanceID != device.id,
+              !runtime.needsWLEDLiveTakeover, runtime.lastError == nil,
+              runtime.isPausedForOverride || (!isCapturing && !captureRequested),
+              let info = runtime.wledInfo else { return nil }
+        return WLEDSelection(info: info, config: device.wled)
+    }
+}
+
 struct EffectsView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var selection: EffectsSelection
@@ -86,7 +98,7 @@ struct EffectsView: View {
                     if let error = state.lastError { Text(error).foregroundStyle(.red) }
                 }
                 if let info = state.wledInfo, !info.effects.isEmpty {
-                    WLEDEffectSection(info: info, manual: state.isPausedForOverride || !controller.isCapturing) { effect in
+                    WLEDEffectSection(info: info, selectedEffect: controller.manualSelection(for: device)?.effect) { effect in
                         Task { await controller.triggerWLEDEffect(id: device.id, effectID: effect) }
                     }
                     .id(device.id)

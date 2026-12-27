@@ -93,6 +93,44 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
     }
 }
 
+extension WLEDServerConfig {
+    // Keep the shortcut indicator and the JSON command on the same RGBW conversion.
+    func solidChannels(r: Int, g: Int, b: Int) -> [Int] {
+        guard rgbw == true else { return [r, g, b] }
+        let white = Int((Double(min(r, g, b)) * (whiteMix ?? 1)).rounded())
+        let gain = min(255, Int((Double(white) * (whiteGain ?? 1)).rounded()))
+        return [r - white, g - white, b - white, gain]
+    }
+}
+
+public struct WLEDSelection {
+    public let effect: Int
+    private let colors: [[Int]?]
+    private let config: WLEDServerConfig
+
+    public init?(info: WLEDDeviceInfo, config: WLEDServerConfig) {
+        guard info.isOn, !info.isLiveActive else { return nil }
+        let ids = config.targetSegments
+        let targets = ids.compactMap { id in info.segments.first { $0.id == id } }
+        guard targets.count == ids.count, let first = targets.first,
+              targets.allSatisfy({ $0.effect == first.effect && $0.isOn != false }) else { return nil }
+        effect = first.effect
+        colors = targets.map(\.color)
+        self.config = config
+    }
+
+    public func matchesColor(r: Int, g: Int, b: Int) -> Bool {
+        guard effect == 0 else { return false }
+        let channels = config.solidChannels(r: r, g: g, b: b)
+        // RGB firmware can include an unused fourth channel in its reply.
+        return colors.allSatisfy { color in
+            guard let color, (3...4).contains(color.count) else { return false }
+            return color.prefix(3).elementsEqual(channels.prefix(3))
+                && (color.count == 4 ? color[3] : 0) == (channels.count == 4 ? channels[3] : 0)
+        }
+    }
+}
+
 public struct WLEDEffectItem: Equatable, Identifiable, Sendable {
     public let id: Int
     public let name: String
@@ -306,8 +344,7 @@ public final class WLEDJSONClient: @unchecked Sendable {
     }
 
     public func setSolidColor(r: Int, g: Int, b: Int, config: WLEDServerConfig, override: Bool = true) async throws {
-        let w = Int((Double(min(r,g,b)) * (config.whiteMix ?? 1)).rounded())
-        let values = config.rgbw == true ? [r-w,g-w,b-w,min(255,Int((Double(w)*(config.whiteGain ?? 1)).rounded()))] : [r,g,b]
+        let values = config.solidChannels(r: r, g: g, b: b)
         var payload: [String: Any] = [
             "on": true,
             "seg": config.targetSegments.map { ["id": $0, "fx": 0, "col": [values]] as [String: Any] }

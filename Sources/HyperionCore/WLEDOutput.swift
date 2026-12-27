@@ -7,6 +7,7 @@ public struct WLEDSegment: Equatable, Codable, Sendable, Identifiable {
     public let white: Bool?
     public let effect: Int
     public var color: [Int]? = nil
+    public var isOn: Bool? = nil
     public var length: Int { stop - start }
 
     static func parse(_ raw: [[String: Any]]) -> [Self] {
@@ -14,7 +15,11 @@ public struct WLEDSegment: Equatable, Codable, Sendable, Identifiable {
             guard let id = value["id"] as? Int, (0...255).contains(id),
                   let start = value["start"] as? Int, let stop = value["stop"] as? Int,
                   start >= 0, start < stop, stop <= 65535 else { return nil }
-            return Self(id: id, start: start, stop: stop, white: (value["lc"] as? Int).map { $0 & 2 != 0 }, effect: value["fx"] as? Int ?? 0, color: (value["col"] as? [[Int]])?.first)
+            return Self(id: id, start: start, stop: stop,
+                        white: (value["lc"] as? Int).map { $0 & 2 != 0 },
+                        effect: value["fx"] as? Int ?? 0,
+                        color: (value["col"] as? [[Int]])?.first,
+                        isOn: value["on"] as? Bool)
         }
     }
 }
