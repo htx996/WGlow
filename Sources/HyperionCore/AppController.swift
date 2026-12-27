@@ -5,17 +5,46 @@ import CoreVideo
 import CoreGraphics
 import Network
 
-public struct InstanceRuntimeState: Equatable, Sendable {
-    public var stage = ""
-    public var socketConnected = false
+public struct OutputMetrics: Equatable, Sendable {
     public var latencyHistory = [Double]()
-    public var status: ConnectionStatus = .disconnected
     public var latencyMedianMs: Double?
     public var latencyP95Ms: Double?
     public var sentFPS: Double = 0
     public var droppedFrames: Int = 0
     public var resolution: String = "-"
     public var detectedBorder: DetectedBorder = .zero
+
+    mutating func recordLatency(_ stats: (median: Double, p95: Double)?) {
+        latencyMedianMs = stats?.median
+        latencyP95Ms = stats?.p95
+        guard let stats else { return }
+        latencyHistory.append(max(0, stats.p95 - stats.median))
+        if latencyHistory.count > 60 { latencyHistory.removeFirst() }
+    }
+}
+
+/// Only the diagnostics window observes this object. Publishing one snapshot
+/// must never invalidate settings, the popover or the status item.
+@MainActor
+public final class DiagnosticsModel: ObservableObject {
+    @Published public private(set) var outputs: [UUID: OutputMetrics] = [:]
+    public var isVisible = false {
+        didSet { if !isVisible { reset() } }
+    }
+
+    func publish(_ values: [UUID: OutputMetrics]) {
+        if isVisible { outputs = values }
+    }
+
+    func reset() {
+        if !outputs.isEmpty { outputs.removeAll() }
+    }
+}
+
+public struct InstanceRuntimeState: Equatable, Sendable {
+    public var stage = ""
+    public var socketConnected = false
+    public var status: ConnectionStatus = .disconnected
     public var isPausedForOverride: Bool = false
     public var wledInfo: WLEDDeviceInfo?
     public var hyperionInfo: HyperionServerInfo?
@@ -255,7 +284,7 @@ public final class AppController: ObservableObject {
     @Published public private(set) var displays: [DisplayInfo] = []
     @Published public private(set) var hasPermission: Bool = ScreenCaptureManager.hasScreenCapturePermission()
     @Published public private(set) var runtimeStates: [UUID: InstanceRuntimeState] = [:]
-    @Published public private(set) var captureFPS: Double = 0
+    public let diagnostics = DiagnosticsModel()
     @Published public private(set) var activeStreamCount: Int = 0
     @Published public private(set) var globalError: String?
     @Published public var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
@@ -322,14 +351,6 @@ public final class AppController: ObservableObject {
     @Published public var renamingInstanceID: UUID?
     @Published public var renameDraft: String = ""
     /// A standalone menu needs border changes but no latency chart updates.
-    public var isMenuVisible = false
-    public var isSettingsVisible = false {
-        didSet {
-            if isSettingsVisible && !oldValue && captureFPS != latestCaptureFPS {
-                captureFPS = latestCaptureFPS
-            }
-        }
-    }
     /// The native context menu can open without a visible SwiftUI view.
     public private(set) var latestCaptureFPS: Double = 0
     /// 当缺少屏幕录制权限时回调 UI 层弹出引导窗口
@@ -523,8 +544,8 @@ public final class AppController: ObservableObject {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "WGlow-diagnostics.txt"
         let report = health.report + config.instances.enumerated().map { index, item in
-            let rt = state(for: item.id)
-            return "output \(index+1) enabled=\(item.isEnabled) ws=\(rt.socketConnected) fps=\(Int(rt.sentFPS)) drops=\(rt.droppedFrames) p95ms=\(Int(rt.latencyP95Ms ?? 0))"
+            let rt = diagnostics.outputs[item.id] ?? OutputMetrics()
+            return "output \(index+1) enabled=\(item.isEnabled) ws=\(state(for: item.id).socketConnected) fps=\(Int(rt.sentFPS)) drops=\(rt.droppedFrames) p95ms=\(Int(rt.latencyP95Ms ?? 0))"
         }.joined(separator: "\n")
         if panel.runModal() == .OK, let url = panel.url {
             do { try report.write(to: url, atomically: true, encoding: .utf8) }
@@ -555,6 +576,7 @@ public final class AppController: ObservableObject {
     init(config: AppConfig, recoveryStore: WLEDRecoveryStore?) {
         self.config = config
         self.journal = recoveryStore
+        self.selectedSettingsTab = config.needsSetup ? 0 : 4
         if self.config.selectedInstanceID == nil {
             self.config.selectedInstanceID = self.config.instances.first?.id
         }
@@ -614,6 +636,12 @@ public final class AppController: ObservableObject {
                            external: wledLeases[id]?.yielded == true || state(for: id).needsWLEDLiveTakeover,
                            locator: locatingInstanceID == id, manual: state(for: id).isPausedForOverride,
                            screen: runners[id]?.wledClient != nil)
+    }
+
+    public func canResumeSync(for id: UUID) -> Bool {
+        guard isCapturing, locatingInstanceID != id,
+              let runner = runners[id], state(for: id).isPausedForOverride else { return false }
+        return runner.wledClient != nil || runner.flatBufferClient != nil
     }
 
     public func state(for id: UUID) -> InstanceRuntimeState {
@@ -1225,7 +1253,6 @@ public final class AppController: ObservableObject {
             let runner = InstanceOutputRunner(id: inst.id, backendKind: inst.backendKind)
             var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
             rt.lastError = nil
-            rt.droppedFrames = 0
             rt.isPausedForOverride = false
             runtimeStates[inst.id] = rt
 
@@ -1471,7 +1498,7 @@ public final class AppController: ObservableObject {
         let names = config.instances.filter { ids.contains($0.id) }.map(\.name).joined(separator: "、")
         displayWaitMessage = displays.isEmpty
             ? "正在等待系统提供可采集的显示器，将自动重试。"
-            : "\(names) 正在等待目标显示器。可在「采集与黑边」重新选择。"
+            : "\(names) 正在等待目标显示器。可在「屏幕」重新选择。"
         for id in ids {
             updateRuntime(id: id) {
                 $0.lastError = nil
@@ -1638,7 +1665,7 @@ public final class AppController: ObservableObject {
         isCapturing = false
         activeStreamCount = 0
         latestCaptureFPS = 0
-        captureFPS = 0
+        diagnostics.reset()
         // 先停输出，再释放设备，避免停止过程中继续覆盖原始状态。
         for runner in existingRunners { await runner.stopAndWait() }
         for group in existingGroups { await group.captureManager.stop() }
@@ -1660,11 +1687,6 @@ public final class AppController: ObservableObject {
                 $0.isPausedForOverride = false
                 $0.stage = ""
                 $0.socketConnected = false
-                $0.sentFPS = 0
-                $0.droppedFrames = 0
-                $0.latencyHistory.removeAll()
-                $0.latencyMedianMs = nil
-                $0.latencyP95Ms = nil
                 $0.status = .disconnected
             }
         }
@@ -1735,7 +1757,7 @@ public final class AppController: ObservableObject {
     private func updateRuntime(id: UUID, _ mutate: (inout InstanceRuntimeState) -> Void) {
         var rt = runtimeStates[id] ?? InstanceRuntimeState()
         mutate(&rt)
-        runtimeStates[id] = rt
+        if runtimeStates[id] != rt { runtimeStates[id] = rt }
     }
 
     private func recordSentFrame(id: UUID) {
@@ -1909,7 +1931,7 @@ public final class AppController: ObservableObject {
 
     private func tickStatsTimer() {
         checkWLEDOwnership()
-        guard isSettingsVisible || isMenuVisible else {
+        guard diagnostics.isVisible else {
             latestCaptureFPS = statsLock.withLock {
                 let count = capturedCountWindow
                 capturedCountWindow = 0
@@ -1931,33 +1953,19 @@ public final class AppController: ObservableObject {
         }
 
         latestCaptureFPS = Double(snap.0)
-        guard isSettingsVisible else {
-            var updates = runtimeStates
-            for (id, border) in snap.4 where updates[id]?.detectedBorder != border {
-                updates[id]?.detectedBorder = border
-            }
-            if updates != runtimeStates { runtimeStates = updates }
-            return
-        }
-        if captureFPS != latestCaptureFPS { captureFPS = latestCaptureFPS }
-        var updates = runtimeStates
+        var updates = [UUID: OutputMetrics]()
         for inst in config.instances {
-            var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
+            var rt = diagnostics.outputs[inst.id] ?? OutputMetrics()
             rt.sentFPS = Double(snap.1[inst.id] ?? 0)
             let stats = runners[inst.id]?.wledClient?.measuredLatency()
-            rt.latencyMedianMs = stats?.median
-            rt.latencyP95Ms = stats?.p95
-            if let stats {
-                rt.latencyHistory.append(max(0, stats.p95 - stats.median))
-                if rt.latencyHistory.count > 60 { rt.latencyHistory.removeFirst() }
-            }
+            rt.recordLatency(stats)
             let counts = runners[inst.id]?.wledClient?.deliveryCounters()
             rt.droppedFrames = (snap.2[inst.id] ?? 0) + (counts?.coalesced ?? 0) + (counts?.expired ?? 0)
             if let r = snap.3[inst.id] { rt.resolution = r }
             if let b = snap.4[inst.id] { rt.detectedBorder = b }
-            if updates[inst.id] != rt { updates[inst.id] = rt }
+            updates[inst.id] = rt
         }
-        if runtimeStates != updates { runtimeStates = updates }
+        diagnostics.publish(updates)
     }
 
     // MARK: - Power and user-presence lifecycle

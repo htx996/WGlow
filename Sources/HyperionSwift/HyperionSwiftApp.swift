@@ -5,12 +5,15 @@ import HyperionCore
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let controller = AppController()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var menuBarHosting: NSHostingController<MenuBarView>?
     private var settingsWindow: NSWindow?
+    private var diagnosticsWindow: NSWindow?
+    private var effectsWindow: NSWindow?
+    private let effectsSelection = EffectsSelection()
     private var cancellables: Set<AnyCancellable> = []
     private var appearanceObservation: NSKeyValueObservation?
     private var clickOutsideMonitor: Any?
@@ -168,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             onOpenApp: { [weak self] in
                 self?.openSettingsWindow()
             },
+            onEffects: { [weak self] id in self?.openEffects(id) },
             onQuit: { [weak self] in
                 self?.closePopover()
                 NSApp.terminate(nil)
@@ -179,13 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let hosting = NSHostingController(rootView: root)
         hosting.sizingOptions = []
         menuBarHosting = hosting
-        popover.delegate = self
         popover.contentViewController = hosting
         popover.behavior = .transient
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        controller.isMenuVisible = false
     }
 
     private func observeCaptureStateForIcon() {
@@ -249,24 +248,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    private func updateUIVisibility() {
-        controller.isMenuVisible = popover.isShown
-        controller.isSettingsVisible = settingsWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
+    private func presentWindow(_ win: NSWindow) {
+        if popover.isShown { closePopover() }
+        if win.isMiniaturized { win.deminiaturize(nil) }
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
-        // At willClose AppKit can still report isVisible, including on the
-        // next main-actor turn. Only the popover can still need live metrics.
-        controller.isSettingsVisible = false
+    private func auxiliaryWindow<Content: View>(_ title: String, content: Content) -> NSWindow {
+        let win = NSWindow(contentViewController: NSHostingController(rootView:
+            content.frame(minWidth: 500, idealWidth: 690, minHeight: 320, idealHeight: 550)))
+        win.title = title
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        return win
+    }
+
+    private func openDiagnostics() {
+        if diagnosticsWindow == nil {
+            diagnosticsWindow = auxiliaryWindow("诊断与性能", content:
+                DiagnosticsView(controller: controller, metrics: controller.diagnostics))
+        }
+        if let win = diagnosticsWindow {
+            presentWindow(win)
+            updateDiagnosticsVisibility(win)
+        }
+    }
+
+    private func openEffects(_ id: UUID) {
+        effectsSelection.id = id
+        if effectsWindow == nil {
+            effectsWindow = auxiliaryWindow("更多特效", content:
+                EffectsView(controller: controller, selection: effectsSelection))
+        }
+        if let win = effectsWindow { presentWindow(win) }
+    }
+
+    private func updateDiagnosticsVisibility(_ win: NSWindow) {
+        controller.diagnostics.isVisible = win.isVisible && !win.isMiniaturized
+            && win.occlusionState.contains(.visible)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if let win = diagnosticsWindow, notification.object as? NSWindow === win {
+            updateDiagnosticsVisibility(win)
+        }
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
-        updateUIVisibility()
+        if let win = diagnosticsWindow, notification.object as? NSWindow === win {
+            controller.diagnostics.isVisible = false
+        }
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        updateUIVisibility()
+        windowDidChangeOcclusionState(notification)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow else { return }
+        if win === diagnosticsWindow {
+            diagnosticsWindow = nil
+            controller.diagnostics.isVisible = false
+        } else if win === effectsWindow {
+            effectsWindow = nil
+        }
     }
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
@@ -274,7 +322,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         controller.refreshCapturePermission()
         resizePopover(forOpening: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        controller.isMenuVisible = popover.isShown
     }
 
     private func resizePopover(forOpening: Bool = false) {
@@ -307,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             statusText = message
         } else if controller.isCapturing {
             let enabledCount = controller.config.instances.filter(\.isEnabled).count
-            statusText = String(format: "%d 个实例同步中 · %.0f fps", enabledCount, controller.latestCaptureFPS)
+            statusText = String(format: "%d 台设备同步中 · %.0f fps", enabledCount, controller.latestCaptureFPS)
         } else {
             statusText = "已待机"
         }
@@ -347,11 +394,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             fitSettingsWindow()
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            updateUIVisibility()
             return
         }
 
-        let root = SettingsView(controller: controller)
+        let root = SettingsView(controller: controller,
+            onDiagnostics: { [weak self] in self?.openDiagnostics() },
+            onEffects: { [weak self] id in self?.openEffects(id) })
             .frame(minWidth: 640, minHeight: 360)
         let hosting = NSHostingController(rootView: root)
         let win = NSWindow(contentViewController: hosting)
@@ -369,7 +417,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
-        updateUIVisibility()
     }
 
     private func fitSettingsWindow() {

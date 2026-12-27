@@ -37,7 +37,7 @@ struct OutputOptions: View {
 
     private var policies: some View {
         let p = server?.policy ?? SourcePolicy()
-        return Section("信号源与自动恢复") {
+        return DisclosureGroup("信号源与自动恢复") {
             Text("数字越大优先级越高。同级依次为定位、手动、屏幕。系统暂停、外部实时源及关灯始终优先。")
                 .font(.caption).foregroundStyle(.secondary)
             Stepper("屏幕同步   \(p.screen)", value: rule(\.screen), in: 1...255)
@@ -57,7 +57,7 @@ struct OutputOptions: View {
     private var segmentControls: some View {
         let active = server?.segments ?? []
         let available = controller.state(for: id).wledInfo?.segments ?? []
-        return Section("多分段映射") {
+        return DisclosureGroup("多分段映射") {
             Text("添加后取代单段输出。只向已选地址发送 DDP，电源与硬件亮度仍由整台设备共享。移除全部分段可回到单段模式。")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(active) { item in
@@ -83,25 +83,29 @@ struct OutputOptions: View {
     }
 
     var body: some View {
-        let rt = controller.state(for: id)
-        Section("延迟校准") {
-            if let jitter = rt.latencyHistory.last {
-                LabeledContent("发送抖动 · P95 与中位数之差", value: String(format: "%.2f ms", jitter))
-                JitterChart(values: rt.latencyHistory)
-            }
-            Button("估算并填写多设备延迟") { Task { await controller.calibrateNetwork() } }
-                .disabled(controller.calibrating)
-            Text(controller.calibrationReport.isEmpty
-                 ? "按 7 次网络往返时间估算，覆盖已启用设备的发送延迟。实际发光时间可再手动微调。"
-                 : controller.calibrationReport)
-                .font(.caption).foregroundStyle(.secondary)
-        }
+        let multi = controller.config.instances.filter { $0.isEnabled && $0.backendKind == .wled }.count > 1
         policies
         segmentControls
+        if multi || (server?.delayMs ?? 0) != 0 {
+            DisclosureGroup("延迟补偿") {
+                Stepper("发送延迟 \(server?.delayMs ?? 0) ms", value: Binding(
+                    get: { server?.delayMs ?? 0 },
+                    set: { value in modify { $0.delayMs = value } }
+                ), in: 0...500)
+                if multi {
+                    Button("估算并填写多设备延迟") { Task { await controller.calibrateNetwork() } }
+                        .disabled(controller.calibrating)
+                        .help("按 7 次网络往返时间估算，覆盖所有已启用灯带的发送延迟。")
+                    if !controller.calibrationReport.isEmpty {
+                        Text(controller.calibrationReport).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
 
-private struct JitterChart: View {
+struct JitterChart: View {
     let values: [Double]
     var body: some View {
         Canvas { context, size in

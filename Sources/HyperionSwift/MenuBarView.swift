@@ -5,6 +5,7 @@ import HyperionCore
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
     var onOpenApp: () -> Void = {}
+    var onEffects: (UUID) -> Void = { _ in }
     var onQuit: () -> Void = { NSApp.terminate(nil) }
 
     var onSizeChange: () -> Void = {}
@@ -45,8 +46,10 @@ struct MenuBarView: View {
                 devices
             }
             Divider()
-            quickColorSection
-            Divider()
+            if controller.config.instances.contains(where: \.isEnabled) {
+                quickColorSection
+                Divider()
+            }
             footerSection
         }
     }
@@ -77,7 +80,16 @@ struct MenuBarView: View {
     private var statusText: String {
         if controller.isWaitingForResume { return "已暂停" }
         if controller.displayWaitMessage != nil { return "等待显示器" }
-        if controller.isCapturing { return hasOverrideActive ? "手动控制中" : "同步中" }
+        if controller.isCapturing {
+            let active = controller.config.instances.filter(\.isEnabled)
+            if active.count == 1, let item = active.first {
+                let state = controller.state(for: item.id)
+                if controller.locatingInstanceID == item.id { return "灯珠定位" }
+                if state.isPausedForOverride { return state.stage == "外部控制" ? "外部控制" : "已暂停" }
+                if !state.stage.isEmpty { return state.stage }
+            }
+            return hasOverrideActive ? (active.allSatisfy { controller.state(for: $0.id).isPausedForOverride } ? "已暂停" : "部分暂停") : "同步中"
+        }
         if controller.captureRequested { return "启动中" }
         return "待机"
     }
@@ -85,9 +97,6 @@ struct MenuBarView: View {
     private var headerSection: some View {
         HStack {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(overallStatusColor)
-                    .frame(width: 8, height: 8)
                 Text("WGlow")
                     .font(.headline)
                 Text(statusText)
@@ -151,16 +160,17 @@ struct MenuBarView: View {
         let instID = inst.id
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Toggle("启用 \(inst.name)", isOn: Binding(
-                    get: { controller.config.instances.first(where: { $0.id == instID })?.isEnabled ?? false },
-                    set: { val in controller.setInstanceEnabled(id: instID, enabled: val) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.checkbox)
-
-                Circle()
-                    .fill(instanceStatusColor(inst: inst, state: state))
-                    .frame(width: 7, height: 7)
+                if controller.config.instances.count > 1 || !inst.isEnabled {
+                    Toggle("启用 \(inst.name)", isOn: Binding(
+                        get: { controller.config.instances.first(where: { $0.id == instID })?.isEnabled ?? false },
+                        set: { val in controller.setInstanceEnabled(id: instID, enabled: val) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                }
+                if controller.config.instances.count > 1 {
+                    Circle().fill(instanceStatusColor(inst: inst, state: state)).frame(width: 7, height: 7)
+                }
 
                 Text(inst.name)
                     .font(.body.weight(.medium))
@@ -180,31 +190,19 @@ struct MenuBarView: View {
                     .help(info.isOn ? "关闭 WLED" : "打开 WLED")
                 }
 
-                Button {
-                    controller.openWebUI(for: inst.id)
-                } label: {
-                    Image(systemName: "globe")
-                        .font(.caption)
+                if state.lastError != nil || (inst.backendKind == .wled && state.wledInfo == nil) {
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        Task { await controller.refreshDeviceInfo(for: instID) }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("打开设备管理页")
-                .help("打开设备管理页")
             }
-
-            if state.isPausedForOverride {
-                Text("屏幕同步已暂停")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if !state.stage.isEmpty && inst.isEnabled {
-                Text(state.stage + (state.socketConnected ? " · WebSocket" : ""))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            if controller.config.instances.count > 1 && inst.isEnabled && !state.stage.isEmpty && state.stage != "同步中" {
+                Text(state.stage).font(.caption).foregroundStyle(.secondary)
             }
-
-            if inst.capture.blackBorder.enabled && controller.isCapturing && inst.isEnabled && !state.detectedBorder.isZero {
-                Text("黑边: \(state.detectedBorder.description)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            if inst.backendKind == .wled, let info = state.wledInfo {
+                HardwareBrightness(controller: controller, device: inst, brightness: info.brightness)
+                    .controlSize(.small)
             }
             if inst.backendKind == .wled, let info = state.wledInfo, inst.wled.segmentID == nil, inst.wled.segments?.isEmpty != false, info.ledCount > 0, info.ledCount != inst.wled.layout.outputLEDCount {
                 Text("灯珠数不匹配：设备 \(info.ledCount) / 输出 \(inst.wled.layout.outputLEDCount)")
@@ -234,6 +232,16 @@ struct MenuBarView: View {
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .contextMenu {
+            Button("刷新设备状态") { Task { await controller.refreshDeviceInfo(for: instID) } }
+            Button("打开设备管理页") { controller.openWebUI(for: instID) }
+            if inst.backendKind == .wled {
+                Button("更多特效…") { onEffects(instID) }
+            }
+            Button(inst.isEnabled ? "停用设备" : "启用设备") {
+                controller.setInstanceEnabled(id: instID, enabled: !inst.isEnabled)
+            }
+        }
     }
 
     private struct QuickEffect: Identifiable {
@@ -280,28 +288,22 @@ struct MenuBarView: View {
                 }
             }
 
-            Divider()
-                .opacity(0.45)
-
-            // 快捷特效网格（2 行 × 3 列，对应 WLED 标准特效 ID）
-            VStack(alignment: .leading, spacing: 6) {
-                Text("快捷特效")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
-                LazyVGrid(columns: columns, spacing: 6) {
-                    ForEach(Self.quickEffects) { effect in
-                        effectTile(effect)
-                    }
+            if let device = controller.config.instances.first(where: { $0.isEnabled && $0.backendKind == .wled }) {
+                HStack {
+                    Text("快捷特效").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("更多特效…") { onEffects(device.id) }
+                        .buttonStyle(.link).controlSize(.small)
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                    ForEach(Self.quickEffects) { effect in effectTile(effect) }
                 }
             }
 
-            // 底部操作：恢复流光溢彩 / 刷新设备
-            HStack(spacing: 8) {
-                let resume = Button {
+            if controller.config.instances.contains(where: { $0.isEnabled && controller.canResumeSync(for: $0.id) }) {
+                Button {
                     Task {
-                        for inst in controller.config.instances where inst.isEnabled {
+                        for inst in controller.config.instances where inst.isEnabled && controller.canResumeSync(for: inst.id) {
                             await controller.resumeLiveStream(id: inst.id)
                         }
                     }
@@ -309,26 +311,10 @@ struct MenuBarView: View {
                     Label("恢复流光溢彩", systemImage: "tv.and.mediabox")
                         .frame(maxWidth: .infinity)
                 }
-                if hasOverrideActive {
-                    resume.buttonStyle(.borderedProminent)
-                } else {
-                    resume.buttonStyle(.bordered)
-                }
-
-                Button {
-                    Task {
-                        for inst in controller.config.instances {
-                            await controller.refreshDeviceInfo(for: inst.id)
-                        }
-                    }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-                .help("刷新所有设备状态")
+                .buttonStyle(.borderedProminent)
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in onSizeChange() }
     }
 
     private func effectTile(_ effect: QuickEffect) -> some View {
@@ -379,34 +365,13 @@ struct MenuBarView: View {
 
     private var footerSection: some View {
         HStack {
-            Toggle("开机自启", isOn: Binding(
-                get: { controller.launchAtLogin },
-                set: { controller.applyLaunchAtLogin($0) }
-            ))
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(!LaunchAtLoginManager.isBundledApp)
-
+            Button("设置…", action: onOpenApp).controlSize(.small)
             Spacer()
-
-            Button("设置…") {
-                onOpenApp()
-            }
-            .controlSize(.small)
-
             Button("退出") {
                 onQuit()
             }
             .controlSize(.small)
         }
-    }
-
-    private var overallStatusColor: Color {
-        guard controller.isCapturing else { return .secondary }
-        let enabled = controller.config.instances.filter(\.isEnabled)
-        if enabled.isEmpty { return .secondary }
-        let allConnected = enabled.allSatisfy { controller.state(for: $0.id).status.isConnected }
-        return allConnected ? .green : .orange
     }
 
     private func instanceStatusColor(inst: LEDInstanceConfig, state: InstanceRuntimeState) -> Color {

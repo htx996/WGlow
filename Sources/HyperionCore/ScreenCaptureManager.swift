@@ -53,6 +53,12 @@ extension CaptureConfig {
 
 /// Resolve all outputs against the same ScreenCaptureKit enumeration. A missing
 /// screen must not redirect two distinct saved targets to the same physical display.
+extension AppConfig {
+    public func effectiveDisplay(for id: UUID, in displays: [DisplayInfo]) -> DisplayInfo? {
+        CaptureDisplayPlan(instances: instances, displays: displays).targets[id]
+    }
+}
+
 struct CaptureDisplayPlan {
     let targets: [UUID: DisplayInfo]
     let missing: Set<UUID>
