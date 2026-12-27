@@ -16,11 +16,11 @@ struct MenuBarView: View {
             if controller.config.instances.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("欢迎使用 WGlow").font(.headline)
-                    Text("先连接灯带，或导入已有的配置。").foregroundStyle(.secondary)
+                    Text("连接灯带或导入配置。").foregroundStyle(.secondary)
                     HStack {
                         Button("退出", action: onQuit)
                         Spacer()
-                        Button("开始设置…", action: onOpenApp).buttonStyle(.borderedProminent)
+                        Button("开始设置", action: onOpenApp).buttonStyle(.borderedProminent)
                     }
                 }
             } else {
@@ -239,7 +239,7 @@ struct MenuBarView: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button("刷新设备状态") { Task { await controller.refreshDeviceInfo(for: instID) } }
-            Button("打开设备管理页") { controller.openWebUI(for: instID) }
+            Button("打开管理页") { controller.openWebUI(for: instID) }
             if inst.backendKind == .wled {
                 Button("更多特效…") { onEffects(instID) }
             }
@@ -283,7 +283,7 @@ struct MenuBarView: View {
         return VStack(alignment: .leading, spacing: 10) {
             // 纯色快捷条
             HStack(spacing: 8) {
-                Text("快捷纯色")
+                Text("纯色")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -299,10 +299,12 @@ struct MenuBarView: View {
 
             if let device = wled.first {
                 HStack {
-                    Text("快捷特效").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text("特效").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     Spacer()
-                    Button("更多特效…") { onEffects(device.id) }
+                    Button("更多…") { onEffects(device.id) }
                         .buttonStyle(.link).controlSize(.small)
+                        .accessibilityLabel("更多特效")
+                        .help("浏览和搜索 WLED 特效")
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                     ForEach(Self.quickEffects) { effect in
@@ -319,10 +321,11 @@ struct MenuBarView: View {
                         }
                     }
                 } label: {
-                    Label("恢复流光溢彩", systemImage: "tv.and.mediabox")
+                    Label("恢复同步", systemImage: "tv.and.mediabox")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .help("恢复已暂停灯带的屏幕同步")
                 .transition(.opacity.animation(motion ? .easeOut(duration: 0.16) : nil))
             }
         }
@@ -381,7 +384,8 @@ struct MenuBarView: View {
 
     private var footerSection: some View {
         HStack {
-            Button("设置…", action: onOpenApp).controlSize(.small)
+            Button("设置", action: onOpenApp).controlSize(.small)
+                .help("打开 WGlow 设置")
             Spacer()
             Button("退出") {
                 onQuit()

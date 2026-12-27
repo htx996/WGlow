@@ -509,8 +509,8 @@ public enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable, Senda
 
     public var displayName: String {
         switch self {
-        case .monochrome: return "单色（开启白色 / 关闭浅灰）"
-        case .colorful: return "彩色（开启彩色 / 关闭浅灰）"
+        case .monochrome: return "单色"
+        case .colorful: return "彩色"
         }
     }
 }

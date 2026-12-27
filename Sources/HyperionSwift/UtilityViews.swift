@@ -91,7 +91,7 @@ struct EffectsView: View {
                         }
                         Spacer()
                         if controller.canResumeSync(for: device.id) {
-                            Button("恢复流光溢彩") { Task { await controller.resumeLiveStream(id: device.id) } }
+                            Button("恢复同步") { Task { await controller.resumeLiveStream(id: device.id) } }
                         }
                         Button("刷新") { Task { await controller.refreshDeviceInfo(for: device.id) } }
                     }

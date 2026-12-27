@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func setupApplicationMenu() {
         let menu = NSMenu()
         let application = NSMenu(title: "WGlow")
-        application.addItem(withTitle: "设置…", action: #selector(openAppAction), keyEquivalent: ",").target = self
+        application.addItem(withTitle: "设置", action: #selector(openAppAction), keyEquivalent: ",").target = self
         application.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         application.addItem(withTitle: "退出 WGlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let applicationItem = NSMenuItem()

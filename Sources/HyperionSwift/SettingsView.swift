@@ -102,7 +102,7 @@ struct SettingsView: View {
                   systemImage: controller.hasPermission ? "checkmark.circle.fill" : "display")
             Spacer()
             if !controller.hasPermission {
-                Button("去授权…") {
+                Button("授权") {
                     controller.flushConfigSave()
                     controller.requestPermissionAndOpenSettings()
                 }
@@ -216,11 +216,11 @@ struct SettingsView: View {
                         ForEach(controller.config.instances) { item in Text(item.name).tag(item.id) }
                     }.lineLimit(1).frame(maxWidth: 360, alignment: .leading)
                 } else if controller.isCapturing {
-                    Text(tab == 3 ? "更改采集参数后，请重启同步。" : "更改连接或输出参数后，请重启同步。").foregroundStyle(.secondary)
+                    Text(tab == 3 ? "采集设置在重启同步后生效。" : "连接和输出设置在重启同步后生效。").foregroundStyle(.secondary)
                 }
                 Spacer()
                 if tab == 0 || tab == 3 {
-                    Button(controller.captureRequested ? "应用并重启同步" : "开始同步") {
+                    Button(controller.captureRequested ? "重启同步" : "开始同步") {
                         Task { await controller.restartCapture() }
                     }
                     .primaryActionStyle()
@@ -237,21 +237,22 @@ struct SettingsView: View {
         Form {
             if !controller.hasPermission { Section { permissionRow } }
             Section("启动与外观") {
-                Toggle("登录时自动打开 WGlow", isOn: Binding(
+                Toggle("登录时打开 WGlow", isOn: Binding(
                     get: { controller.launchAtLogin }, set: { controller.applyLaunchAtLogin($0) }
                 )).disabled(!LaunchAtLoginManager.isBundledApp)
-                Toggle("打开 WGlow 时自动同步", isOn: $controller.config.autoStartCaptureOnLaunch)
-                Picker("菜单栏图标样式", selection: $controller.config.menuBarIconStyle) {
+                Toggle("启动时自动同步", isOn: $controller.config.autoStartCaptureOnLaunch)
+                Picker("菜单栏图标", selection: $controller.config.menuBarIconStyle) {
                     ForEach(MenuBarIconStyle.allCases) { style in
                         Text(style.displayName).tag(style)
                     }
                 }
+                .help("同步时使用所选样式，停止同步后图标变暗。")
             }
             Section("灯带电源") {
                 Picker("停止同步时", selection: $controller.config.powerPolicy.onStop) {
                     ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
                 }
-                Picker("退出 App 时", selection: $controller.config.powerPolicy.onQuit) {
+                Picker("退出时", selection: $controller.config.powerPolicy.onQuit) {
                     ForEach(WLEDReleasePower.allCases) { action in Text(action.displayName).tag(action) }
                 }
                 DisclosureGroup("高级设置") {
@@ -375,13 +376,13 @@ struct SettingsView: View {
                     Button {
                         controller.presentAddWLEDSheet(autoScan: true)
                     } label: {
-                        Label("扫描 / 添加 WLED", systemImage: "dot.radiowaves.left.and.right")
+                        Label("添加 WLED…", systemImage: "dot.radiowaves.left.and.right")
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
 
                     Menu("更多") {
-                        Button("通过 IP 添加 WLED") {
+                        Button("通过 IP 或域名添加…") {
                             controller.presentAddWLEDSheet(autoScan: false)
                         }
                         Button("添加 Hyperion.ng / HyperHDR") {
@@ -571,13 +572,13 @@ struct SettingsView: View {
                 }
 
                 if reportedLEDs > 0 && reportedLEDs != layout.outputLEDCount {
-                    Text("提示：WLED 设备上报灯珠数为 \(reportedLEDs) 颗，当前硬件输出灯珠数为 \(layout.outputLEDCount) 颗，请核对。")
+                    Text("灯珠数不匹配：设备 \(reportedLEDs) 颗，输出 \(layout.outputLEDCount) 颗。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
             }
 
-            Section("四边灯珠数量") {
+            Section("四边灯珠数") {
                 HStack(spacing: 8) {
                     edgeCount(.top, color: .red, layout: binding)
                     Divider()
@@ -627,7 +628,7 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("游标灯珠")
+                Text("白灯编号")
                     .font(.caption.weight(.medium))
                     .frame(width: 56, alignment: .leading)
                 Slider(
@@ -644,8 +645,8 @@ struct SettingsView: View {
                 )
                 EditableIntField(value: cursor, maxValue: maxIdx, alignment: .center)
                     .frame(width: 62, height: 22)
-                    .accessibilityLabel("游标灯珠")
-                Stepper("调整游标灯珠", value: cursor, in: 0...maxIdx)
+                    .accessibilityLabel("白灯编号")
+                Stepper("调整白灯编号", value: cursor, in: 0...maxIdx)
                     .labelsHidden().fixedSize()
                 Text("/ \(maxIdx)")
                     .font(.caption.monospacedDigit())
@@ -653,10 +654,10 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                Text("有效范围(可选)")
+                Text("有效范围（可选）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                let startLabel = controller.cornerWizardActiveStart.map { "起点: \($0)" } ?? "起点(可选)"
+                let startLabel = controller.cornerWizardActiveStart.map { "起点 \($0)" } ?? "设为起点"
                 Button(startLabel) {
                     if controller.cornerWizardActiveStart == clampedCursor {
                         controller.clearActiveStart()
@@ -669,7 +670,7 @@ struct SettingsView: View {
                 .tint(controller.cornerWizardActiveStart != nil ? .orange : .secondary)
                 .help("例如从第 3 颗（索引 2）开始，则前面的 0..1 自动进入黑名单（再次点击取消）")
 
-                let endLabel = controller.cornerWizardActiveEnd.map { "终点: \($0)" } ?? "终点(可选)"
+                let endLabel = controller.cornerWizardActiveEnd.map { "终点 \($0)" } ?? "设为终点"
                 Button(endLabel) {
                     if controller.cornerWizardActiveEnd == clampedCursor {
                         controller.clearActiveEnd()
@@ -732,7 +733,7 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 } else {
-                    Text("记录四角自动识别多余灯珠；也可用上方「起点 / 终点」手动限定有效范围（0..\(maxIdx)）")
+                    Text("记录四角可自动识别多余灯珠，也可手动设定有效范围（0–\(maxIdx)）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -742,7 +743,7 @@ struct SettingsView: View {
                 }
                 .controlSize(.small)
                 .disabled(controller.cornerWizardCorners.isEmpty && controller.cornerWizardActiveStart == nil && controller.cornerWizardActiveEnd == nil)
-                Button("应用并四边预览") {
+                Button("应用并预览") {
                     controller.applyCornerWizard(for: instID)
                 }
                 .controlSize(.small)
@@ -881,7 +882,7 @@ struct SettingsView: View {
                 Button("导入 .cube…") { importCube(for: controller.config.instances[index].id) }
             }
             if let cubeError = controller.cubeImportError { Text(cubeError).font(.caption).foregroundStyle(.red) }
-            Text("支持 2–65 阶（最大 16 MiB） RGB 三维查找表，应用于每颗灯珠的取色结果。HDR、RGBW 或加载 LUT 时自动使用浮点处理。")
+            Text("支持 2–65 阶 RGB 3D LUT，最大 16 MiB。使用 HDR、RGBW 或 LUT 时自动启用浮点处理。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -908,7 +909,7 @@ struct SettingsView: View {
                     sliderRow("白平衡 G", value: $controller.config.instances[index].calibration.gainGreen, range: 0.2...1.5, format: "%.2f")
                     sliderRow("白平衡 B", value: $controller.config.instances[index].calibration.gainBlue, range: 0.2...1.5, format: "%.2f")
                     HStack {
-                        Text("暗部阈值: \(controller.config.instances[index].calibration.blackThreshold)")
+                        Text("暗部阈值 \(controller.config.instances[index].calibration.blackThreshold)")
                             .frame(width: 96, alignment: .leading)
                         Slider(
                             value: Binding(
@@ -925,7 +926,7 @@ struct SettingsView: View {
             Section {
                 Toggle("平滑过渡", isOn: $controller.config.instances[index].smoothing.enabled)
                 if controller.config.instances[index].smoothing.enabled {
-                    sliderRow("过渡时间(ms)", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f")
+                    sliderRow("过渡时间", value: $controller.config.instances[index].smoothing.timeMs, range: 20...600, format: "%.0f ms")
                     DisclosureGroup("平滑模式与输出频率") {
                         Picker("平滑模式", selection: Binding(
                             get: { controller.config.instances[index].smoothing.mode ?? .exponential },
@@ -939,12 +940,12 @@ struct SettingsView: View {
                             get: { controller.config.instances[index].smoothing.adaptive == true },
                             set: { controller.config.instances[index].smoothing.adaptive = $0 }
                         ))
-                        sliderRow("输出频率(Hz)", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f")
+                        sliderRow("输出频率", value: $controller.config.instances[index].smoothing.updateFrequencyHz, range: 15...90, format: "%.0f Hz")
                     }
                 }
                 DisclosureGroup("暗部归零") {
                     HStack {
-                        Text("归零阈值: \(controller.config.instances[index].smoothing.minOutputValue)")
+                        Text("归零阈值 \(controller.config.instances[index].smoothing.minOutputValue)")
                             .frame(width: 96, alignment: .leading)
                         Slider(
                             value: Binding(
@@ -959,9 +960,9 @@ struct SettingsView: View {
             }
             Section {
                 precisionSection(index: index)
-                Button("恢复默认色彩与平滑…") {
+                Button("重置色彩与平滑…") {
                     let alert = NSAlert()
-                    alert.messageText = "恢复默认色彩与平滑？"
+                    alert.messageText = "重置色彩与平滑设置？"
                     alert.informativeText = "仅重置当前灯带的校色和平滑参数，并移除已导入的 3D LUT。"
                     alert.addButton(withTitle: "恢复默认")
                     alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
@@ -1093,11 +1094,11 @@ struct SettingsView: View {
             Section("画面范围") {
                 Toggle("自动检测黑边", isOn: $controller.config.instances[index].capture.blackBorder.enabled)
                 if controller.config.instances[index].capture.blackBorder.enabled {
-                    DisclosureGroup("黑边检测参数") {
+                    DisclosureGroup("黑边参数") {
                         HStack {
                             let th = controller.config.instances[index].capture.blackBorder.threshold
                             let pct = Int((Double(th) / 255.0 * 100.0).rounded())
-                            Text("黑边阈值: \(th) (\(pct)%)")
+                            Text("黑边阈值 \(th) (\(pct)%)")
                                 .frame(width: 118, alignment: .leading)
                             Slider(
                                 value: Binding(
@@ -1114,12 +1115,12 @@ struct SettingsView: View {
                         }
                         HStack {
                             Stepper(
-                                "确认帧数: \(controller.config.instances[index].capture.blackBorder.consistentFrameCount)",
+                                "确认帧数 \(controller.config.instances[index].capture.blackBorder.consistentFrameCount)",
                                 value: $controller.config.instances[index].capture.blackBorder.consistentFrameCount,
                                 in: 1...120
                             )
                             Stepper(
-                                "宽容帧数: \(controller.config.instances[index].capture.blackBorder.maxInconsistentCount)",
+                                "容错帧数 \(controller.config.instances[index].capture.blackBorder.maxInconsistentCount)",
                                 value: $controller.config.instances[index].capture.blackBorder.maxInconsistentCount,
                                 in: 0...30
                             )
@@ -1127,7 +1128,7 @@ struct SettingsView: View {
                     }
                 }
                 DisclosureGroup("光标与裁剪") {
-                    Toggle("采集鼠标光标", isOn: $controller.config.instances[index].capture.showsCursor)
+                    Toggle("包含鼠标指针", isOn: $controller.config.instances[index].capture.showsCursor)
                     Text("手动裁剪（像素）").foregroundStyle(.secondary)
                     HStack(spacing: 12) {
                         labeledNumberField("上", value: $controller.config.instances[index].capture.crop.top, minValue: 0, maxValue: 2000, fieldWidth: 56)
@@ -1210,7 +1211,7 @@ struct SettingsView: View {
                     Button("刷新") {
                         Task { await controller.refreshDeviceInfo(for: inst.id) }
                     }
-                    Button("打开设备管理页") {
+                    Button("打开管理页") {
                         controller.openWebUI(for: inst.id)
                     }
                 }
@@ -1238,7 +1239,7 @@ struct SettingsView: View {
                                 Task { await controller.setWLEDPower(id: inst.id, on: !info.isOn) }
                             }
                             if controller.canResumeSync(for: inst.id) {
-                                Button("恢复流光溢彩") { Task { await controller.resumeLiveStream(id: inst.id) } }
+                                Button("恢复同步") { Task { await controller.resumeLiveStream(id: inst.id) } }
                             }
                             Spacer()
                             Button("更多特效…") { onEffects(inst.id) }
@@ -1322,7 +1323,8 @@ struct SettingsView: View {
             Slider(value: value, in: range)
             Text(String(format: format, value.wrappedValue))
                 .monospacedDigit()
-                .frame(width: 44, alignment: .trailing)
+                .frame(minWidth: 44, alignment: .trailing)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 }
@@ -1444,12 +1446,12 @@ struct LEDLayoutPreview: View {
 
     private var statusHint: String {
         if isCornerWizard {
-            return "四角向导：灯带上白灯位于物理 #\(cursorIndex)"
+            return "四角向导 · 白灯编号 #\(cursorIndex)"
         }
         if positions.isEmpty { return "还没有灯珠" }
         if physIndices.isEmpty { return "没有可用灯珠，请检查屏蔽范围" }
         if isLocating { return "找到闪白的灯珠，点按图中对应的圆点" }
-        return "点按边框上的圆点，对齐灯带的第一颗有效灯珠"
+        return "点按圆点，标记第一颗有效灯珠的位置"
     }
 
     private func edgeColor(_ edge: WLEDDDPProtocol.Edge) -> Color {
@@ -1489,7 +1491,7 @@ struct AddWLEDInstanceSheet: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Text("局域网发现的 WLED 设备")
+                    Text("局域网设备")
                         .font(.subheadline.weight(.medium))
                     if controller.isScanningWLED {
                         ProgressView()
@@ -1508,8 +1510,8 @@ struct AddWLEDInstanceSheet: View {
                 Group {
                     if controller.discoveredWLEDDevices.isEmpty {
                         Text(controller.isScanningWLED
-                             ? "正在扫描局域网中的 WLED 控制器（mDNS + 子网探测）…"
-                             : "未扫描到 WLED 设备，可在下方直接通过 IP 添加，或确认设备与电脑处于同一局域网。")
+                             ? "正在搜索局域网中的 WLED…"
+                             : "未发现 WLED。请检查设备与 Mac 是否在同一局域网，或在下方手动添加。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, minHeight: 108, alignment: .center)
@@ -1556,7 +1558,7 @@ struct AddWLEDInstanceSheet: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("通过 IP / 域名手动添加")
+                Text("手动添加")
                     .font(.subheadline.weight(.medium))
 
                 HStack(spacing: 10) {
@@ -1696,7 +1698,7 @@ struct WLEDEffectSection: View {
         let pageCount = (results.count + pageSize - 1) / pageSize
         let page = min(filter.page, max(0, pageCount - 1))
         let items = results.dropFirst(page * pageSize).prefix(pageSize)
-        Section("WLED 内置特效（共 \(info.effects.count) 个，切换时暂停屏幕同步）") {
+        Section("WLED 特效（\(info.effects.count) 个） · 选择特效会暂停同步") {
             HStack {
                 TextField("按名称或编号搜索特效", text: $filter.query)
                     .textFieldStyle(.roundedBorder)
@@ -1723,7 +1725,7 @@ struct WLEDEffectSection: View {
                 }
             }
             if results.isEmpty {
-                Text("没有匹配的特效，请尝试其他名称或编号。").foregroundStyle(.secondary)
+                Text("未找到匹配的特效。").foregroundStyle(.secondary)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 184), spacing: 6)], spacing: 6) {
                     ForEach(items) { effect in
