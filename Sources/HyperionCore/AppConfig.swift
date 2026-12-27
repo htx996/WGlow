@@ -516,6 +516,12 @@ public enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable, Senda
 }
 
 public struct AppConfig: Codable, Equatable, Sendable {
+    /// The menu targets enabled WLEDs. Prefer the device being edited when eligible.
+    public var menuEffectsDeviceID: UUID? {
+        let candidates = instances.lazy.filter { $0.isEnabled && $0.backendKind == .wled }
+        return (candidates.first { $0.id == selectedInstanceID } ?? candidates.first)?.id
+    }
+
     public var autoStartCaptureOnLaunch: Bool
     // Absent on existing profiles. A pending first setup must survive the
     // system-requested restart after granting screen recording permission.

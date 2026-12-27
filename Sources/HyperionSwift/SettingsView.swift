@@ -54,7 +54,7 @@ struct SettingsView: View {
                     .id(controller.config.instances[idx].id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if !controller.config.needsSetup || activeTab != 0 {
-                        settingsFooter(tab: activeTab, index: idx)
+                        settingsFooter(tab: activeTab)
                     }
                 }
                 .toolbar {
@@ -200,31 +200,52 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func settingsFooter(tab: Int, index: Int) -> some View {
-        let multi = controller.config.instances.count > 1
+    private func settingsFooter(tab: Int) -> some View {
+        let canSwitch = controller.config.instances.count > 1 && tab != 0 && tab != 4
+        let canStart = tab == 0 || tab == 3
+        let hasDevices = controller.config.instances.contains(where: \.isEnabled)
         let message = controller.displayWaitMessage ?? controller.globalError
-        if message != nil || tab == 0 || tab == 3 || (multi && tab != 4) {
+
+        if message != nil || canStart || canSwitch {
             Divider()
-            HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 if let message {
-                    Text(message).foregroundStyle(.orange).lineLimit(2).help(message)
-                } else if multi && tab != 0 {
-                    Picker("当前设备", selection: Binding(
-                        get: { controller.config.instances[index].id },
-                        set: { controller.config.selectedInstanceID = $0 }
-                    )) {
-                        ForEach(controller.config.instances) { item in Text(item.name).tag(item.id) }
-                    }.lineLimit(1).frame(maxWidth: 360, alignment: .leading)
-                } else if controller.isCapturing {
-                    Text(tab == 3 ? "采集设置在重启同步后生效。" : "连接和输出设置在重启同步后生效。").foregroundStyle(.secondary)
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange).lineLimit(2).help(message)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Spacer()
-                if tab == 0 || tab == 3 {
-                    Button(controller.captureRequested ? "重启同步" : "开始同步") {
-                        Task { await controller.restartCapture() }
+                if canStart || canSwitch {
+                    HStack(spacing: 10) {
+                        if canSwitch, let selected = controller.selectedInstance {
+                            Picker("当前设备", selection: Binding(
+                                get: { controller.selectedInstance?.id ?? selected.id },
+                                set: { id in
+                                    guard controller.config.instances.contains(where: { $0.id == id }) else { return }
+                                    NSApp.keyWindow?.makeFirstResponder(nil)
+                                    controller.config.selectedInstanceID = id
+                                }
+                            )) {
+                                ForEach(controller.config.instances) { item in Text(item.name).tag(item.id) }
+                            }
+                            .lineLimit(1).frame(maxWidth: 360, alignment: .leading)
+                            .help(selected.name)
+                        } else if !hasDevices {
+                            Text("请先启用一台设备。").foregroundStyle(.secondary)
+                        } else if controller.isCapturing && message == nil {
+                            Text(tab == 3 ? "采集设置在重启同步后生效。" : "连接和输出设置在重启同步后生效。")
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if canStart {
+                            Button(controller.captureRequested ? "重启同步" : "开始同步",
+                                   systemImage: controller.captureRequested ? "arrow.clockwise" : "play.fill") {
+                                Task { await controller.restartCapture() }
+                            }
+                            .primaryActionStyle().fixedSize()
+                            .disabled(!hasDevices)
+                            .help(hasDevices ? "应用当前设置并开始屏幕同步" : "请先在设备页启用一台设备")
+                        }
                     }
-                    .primaryActionStyle()
-                    .disabled(!controller.config.instances.contains(where: \.isEnabled))
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
@@ -279,16 +300,16 @@ struct SettingsView: View {
                     }
                     .controlSize(.small)
 
-                    Button("诊断与性能…", action: onDiagnostics).controlSize(.small)
                     Spacer()
-
-                    if let msg = controller.configBackupMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(controller.configBackupIsError ? .red : .green)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                    Button("诊断与性能…", systemImage: "waveform.path.ecg", action: onDiagnostics)
+                        .controlSize(.small)
+                }
+                if let msg = controller.configBackupMessage {
+                    Label(msg, systemImage: controller.configBackupIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(controller.configBackupIsError ? .red : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
         }
@@ -315,18 +336,24 @@ struct SettingsView: View {
                         ))
                         .labelsHidden()
                         .toggleStyle(.checkbox)
+                        .help("让\(inst.name)参与同步")
 
                         Button {
-                            if !isSelected { controller.config.selectedInstanceID = inst.id }
+                            if !isSelected {
+                                NSApp.keyWindow?.makeFirstResponder(nil)
+                                controller.config.selectedInstanceID = inst.id
+                            }
                         } label: {
                             HStack(spacing: 10) {
-                                Circle()
-                                    .fill(instanceStatusColor(rt.status))
-                                    .frame(width: 8, height: 8)
+                                Image(systemName: inst.backendKind == .wled ? "light.strip.2" : "server.rack")
+                                    .foregroundStyle(inst.isEnabled ? instanceStatusColor(rt.status) : .secondary)
+                                    .frame(width: 18)
+                                    .help(inst.isEnabled ? rt.status.label : "已停用")
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(inst.name)
                                         .font(.body.weight(isSelected ? .semibold : .regular))
-                                        .lineLimit(1)
+                                        .lineLimit(1).truncationMode(.middle)
+                                        .help(inst.name)
                                     if canDelete {
                                         let host = inst.backendKind == .wled ? inst.wled.host : inst.hyperion.host
                                         Text("\(inst.backendKind.shortName) · \(host)")
@@ -335,9 +362,9 @@ struct SettingsView: View {
                                 }
                                 Spacer()
                                 if isSelected && canDelete {
-                                    Label("当前编辑", systemImage: "checkmark.circle.fill")
-                                        .font(.callout)
+                                    Image(systemName: "checkmark.circle.fill")
                                         .foregroundStyle(.tint)
+                                        .help("当前编辑的设备")
                                 }
                             }
                             .contentShape(Rectangle())
@@ -345,26 +372,16 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-                        Button {
+                        Button("重命名", systemImage: "pencil") {
                             controller.beginRenameInstance(inst)
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption)
                         }
+                        .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                         .accessibilityLabel("重命名设备 \(inst.name)")
                         .help("重命名设备")
 
                         if canDelete {
-                            Button(role: .destructive) {
-                                controller.removeInstance(id: inst.id)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("删除设备 \(inst.name)")
-                            .help("删除设备")
+                            RemoveDeviceButton(controller: controller, device: inst)
                         }
                     }
                     .padding(.vertical, 3)
@@ -376,20 +393,20 @@ struct SettingsView: View {
                     Button {
                         controller.presentAddWLEDSheet(autoScan: true)
                     } label: {
-                        Label("添加 WLED…", systemImage: "dot.radiowaves.left.and.right")
+                        Label("添加 WLED…", systemImage: "plus")
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
 
                     Menu("更多") {
-                        Button("通过 IP 或域名添加…") {
+                        Button("通过 IP 或域名添加…", systemImage: "network") {
                             controller.presentAddWLEDSheet(autoScan: false)
                         }
-                        Button("添加 Hyperion.ng / HyperHDR") {
+                        Button("添加 Hyperion.ng / HyperHDR", systemImage: "server.rack") {
                             controller.addInstance(kind: .hyperion)
                         }
                         Divider()
-                        Button("复制当前设备") {
+                        Button("复制当前设备", systemImage: "plus.square.on.square") {
                             controller.duplicateSelectedInstance()
                         }
                     }
@@ -1061,9 +1078,11 @@ struct SettingsView: View {
             Section("屏幕采集") {
                 HStack {
                     displayPicker(index: index)
-                    Button("刷新") {
+                    Button("刷新显示器", systemImage: "arrow.clockwise") {
                         Task { await controller.refreshDisplays() }
                     }
+                    .labelStyle(.iconOnly)
+                    .help("刷新显示器列表")
                 }
 
                 qualityPicker(index: index)
@@ -1208,17 +1227,16 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("刷新") {
-                        Task { await controller.refreshDeviceInfo(for: inst.id) }
-                    }
-                    Button("打开管理页") {
+                    DeviceRefreshButton(controller: controller, id: inst.id)
+                    Button("管理页", systemImage: "arrow.up.right.square") {
                         controller.openWebUI(for: inst.id)
                     }
                 }
                 if let err = st.lastError, !err.isEmpty {
-                    Text(err)
-                        .font(.caption2)
+                    Label(err, systemImage: "exclamationmark.circle")
+                        .font(.callout)
                         .foregroundStyle(.red)
+                        .textSelection(.enabled)
                 }
                 if inst.isEnabled && inst.backendKind == .wled && st.needsWLEDLiveTakeover {
                     Text("请先停止其他实时控制器，再清除旧实时模式。")
@@ -1235,14 +1253,18 @@ struct SettingsView: View {
                 if let info = st.wledInfo {
                     Section {
                         HStack {
-                            Button(info.isOn ? "关闭灯带" : "打开灯带") {
-                                Task { await controller.setWLEDPower(id: inst.id, on: !info.isOn) }
-                            }
-                            if controller.canResumeSync(for: inst.id) {
-                                Button("恢复同步") { Task { await controller.resumeLiveStream(id: inst.id) } }
-                            }
+                            Label("灯带电源", systemImage: "power")
+                            DevicePowerSwitch(controller: controller, device: inst, isOn: info.isOn)
+                                .labelsHidden().fixedSize()
                             Spacer()
-                            Button("更多特效…") { onEffects(inst.id) }
+                            if controller.canResumeSync(for: inst.id) {
+                                Button("恢复同步", systemImage: "display") {
+                                    Task { await controller.resumeLiveStream(id: inst.id) }
+                                }
+                                .fixedSize()
+                            }
+                            Button("更多特效…", systemImage: "sparkles") { onEffects(inst.id) }
+                                .fixedSize()
                         }
                         HardwareBrightness(controller: controller, device: inst, brightness: info.brightness, showTitle: true)
                     }
@@ -1483,31 +1505,32 @@ struct AddWLEDInstanceSheet: View {
                 Button {
                     controller.startWLEDScan()
                 } label: {
-                    Label(controller.isScanningWLED ? "扫描中…" : "重新扫描", systemImage: "arrow.clockwise")
+                    Label(controller.isScanningWLED ? "扫描中…" : (controller.hasStartedWLEDScan ? "重新扫描" : "扫描"),
+                          systemImage: "dot.radiowaves.left.and.right")
                 }
                 .controlSize(.small)
                 .disabled(controller.isScanningWLED)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("局域网设备")
-                        .font(.subheadline.weight(.medium))
-                    if controller.isScanningWLED {
-                        ProgressView()
-                            .controlSize(.small)
+                if controller.hasStartedWLEDScan || !controller.discoveredWLEDDevices.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("局域网设备")
+                            .font(.subheadline.weight(.medium))
+                        if controller.isScanningWLED {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Spacer()
+                        if !controller.discoveredWLEDDevices.isEmpty {
+                            Text("发现 \(controller.discoveredWLEDDevices.count) 台")
+                                .contentTransition(.numericText())
+                                .feedback(for: controller.discoveredWLEDDevices.count)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    Spacer()
-                    if !controller.discoveredWLEDDevices.isEmpty {
-                        Text("发现 \(controller.discoveredWLEDDevices.count) 台")
-                            .contentTransition(.numericText())
-                            .feedback(for: controller.discoveredWLEDDevices.count)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
 
-                Group {
                     if controller.discoveredWLEDDevices.isEmpty {
                         Text(controller.isScanningWLED
                              ? "正在搜索局域网中的 WLED…"
@@ -1526,10 +1549,12 @@ struct AddWLEDInstanceSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(device.name)
+                                            .lineLimit(1).truncationMode(.middle).help(device.name)
                                             .font(.body.weight(.medium))
                                             .foregroundStyle(exists ? .secondary : .primary)
                                         if exists {
                                             Label("已添加", systemImage: "checkmark.circle")
+                                                .fixedSize()
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -1552,17 +1577,18 @@ struct AddWLEDInstanceSheet: View {
                         .listStyle(.inset)
                         .frame(height: 150)
                     }
+                    Divider()
                 }
             }
-
-            Divider()
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("手动添加")
                     .font(.subheadline.weight(.medium))
 
                 HStack(spacing: 10) {
-                    TextField("例如 192.168.1.50 或 wled.local", text: $controller.manualWLEDHost)
+                    TextField("IP 地址或域名", text: $controller.manualWLEDHost,
+                              prompt: Text("例如 192.168.1.50 或 wled.local"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                     Button("测试连接") {
                         controller.probeManualWLED()
@@ -1607,7 +1633,7 @@ struct AddWLEDInstanceSheet: View {
                 let duplicateInstance = controller.existingWLEDInstance(host: trimmedManualHost, ddpPort: controller.manualWLEDDDPPort)
 
                 if let dup = duplicateInstance {
-                    Text("已存在相同地址的设备「\(dup.name)」（\(trimmedManualHost):\(controller.manualWLEDDDPPort)），不能重复添加。")
+                    Text("已添加「\(dup.name)」（\(trimmedManualHost):\(controller.manualWLEDDDPPort)）。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else if controller.isProbingManualWLED {
@@ -1677,80 +1703,5 @@ struct RenameInstanceSheet: View {
         }
         .padding(18)
         .frame(width: 340)
-    }
-}
-
-struct WLEDEffectSection: View {
-    let info: WLEDDeviceInfo
-    let selectedEffect: Int?
-    let select: (Int) -> Void
-    private final class Filter: ObservableObject {
-        @Published var query = "" {
-            didSet { if page != 0 { page = 0 } }
-        }
-        @Published var page = 0
-    }
-    @StateObject private var filter = Filter()
-    private let pageSize = 24
-
-    var body: some View {
-        let results = info.effects.matchingEffects(filter.query)
-        let pageCount = (results.count + pageSize - 1) / pageSize
-        let page = min(filter.page, max(0, pageCount - 1))
-        let items = results.dropFirst(page * pageSize).prefix(pageSize)
-        Section("WLED 特效（\(info.effects.count) 个） · 选择特效会暂停同步") {
-            HStack {
-                TextField("按名称或编号搜索特效", text: $filter.query)
-                    .textFieldStyle(.roundedBorder)
-                if !filter.query.isEmpty {
-                    Text("\(results.count) 个结果").foregroundStyle(.secondary)
-                    Button("清除") { filter.query = "" }
-                }
-            }
-            if pageCount > 1 {
-                HStack {
-                    Button("上一页", systemImage: "chevron.left") { filter.page = page - 1 }
-                        .disabled(page == 0)
-                    Spacer()
-                    Picker("特效页码", selection: Binding(get: { page }, set: { filter.page = $0 })) {
-                        ForEach(0..<pageCount, id: \.self) { index in
-                            Text("第 \(index + 1) 页，共 \(pageCount) 页").tag(index)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Spacer()
-                    Button("下一页", systemImage: "chevron.right") { filter.page = page + 1 }
-                        .disabled(page + 1 >= pageCount)
-                }
-            }
-            if results.isEmpty {
-                Text("未找到匹配的特效。").foregroundStyle(.secondary)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 184), spacing: 6)], spacing: 6) {
-                    ForEach(items) { effect in
-                        let selected = selectedEffect == effect.id
-                        Button {
-                            select(effect.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text("#\(effect.id)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                Text(effect.name).lineLimit(2).multilineTextAlignment(.leading)
-                                Spacer(minLength: 0)
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                                    .opacity(selected ? 1 : 0)
-                                    .feedback(for: selected)
-                                    .accessibilityHidden(true)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .help("#\(effect.id) \(effect.name)")
-                    }
-                }
-            }
-        }
     }
 }

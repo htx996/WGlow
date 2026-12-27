@@ -78,6 +78,46 @@ struct DevicePresentationTests {
         #expect(layout.mappingSummary.contains("10 个取色位置"))
     }
 
+    @Test func menuUsesEditedWLEDOrFirstEnabledFallback() {
+        var config = AppConfig()
+        let first = config.instances[0]
+        let second = LEDInstanceConfig(name: "电视灯带")
+        let server = LEDInstanceConfig(name: "服务器", backendKind: .hyperion)
+        config.instances = [server, first, second]
+        config.selectedInstanceID = second.id
+        #expect(config.menuEffectsDeviceID == second.id)
+        config.instances[2].isEnabled = false
+        #expect(config.menuEffectsDeviceID == first.id)
+        config.selectedInstanceID = server.id
+        #expect(config.menuEffectsDeviceID == first.id)
+        config.instances[1].isEnabled = false
+        #expect(config.menuEffectsDeviceID == nil)
+        #expect(AppConfig.unconfigured.menuEffectsDeviceID == nil)
+    }
+
+    @Test func effectPagesSkipReservedNumbersAndHandleMissingSelection() {
+        let effects = (0..<80).filter { !(12...38).contains($0) }.map {
+            WLEDEffectItem(id: $0, name: "示例 #\($0)")
+        }
+        #expect(effects.page(containingEffect: 66, pageSize: 24) == 1)
+        #expect(effects.page(containingEffect: 79, pageSize: 24) == 2)
+        #expect(effects.page(containingEffect: 19, pageSize: 24) == 0)
+        #expect(effects.page(containingEffect: nil, pageSize: 24) == 0)
+        #expect(effects.page(containingEffect: 66, pageSize: 0) == 0)
+        #expect(effects.matchingEffects(" #6 ").map(\.id) == [6])
+        #expect(effects.matchingEffects("#12").isEmpty)
+    }
+
+    @Test @MainActor func manualEntryDoesNotReportAScan() {
+        let controller = AppController(config: .unconfigured, recoveryStore: nil)
+        controller.presentAddWLEDSheet(autoScan: false)
+        #expect(!controller.isScanningWLED)
+        #expect(!controller.hasStartedWLEDScan)
+        #expect(controller.isPresentingAddWLEDSheet)
+        controller.dismissAddWLEDSheet()
+        #expect(!controller.isPresentingAddWLEDSheet)
+    }
+
     @Test func filteringDoesNotRenumberEffectCommands() throws {
         var effects = (0..<223).map { "Example \($0)" }
         for id in 45...65 { effects[id] = "RSVD" }

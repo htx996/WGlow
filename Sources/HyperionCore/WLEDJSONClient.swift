@@ -145,8 +145,16 @@ public extension Array where Element == WLEDEffectItem {
     func matchingEffects(_ query: String) -> [WLEDEffectItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return self }
-        let id = Int(text.hasPrefix("#") ? String(text.dropFirst()) : text)
+        if text.hasPrefix("#"), let id = Int(text.dropFirst()) {
+            return filter { $0.id == id }
+        }
+        let id = Int(text)
         return filter { $0.id == id || $0.name.localizedCaseInsensitiveContains(text) }
+    }
+
+    func page(containingEffect id: Int?, pageSize: Int) -> Int {
+        guard pageSize > 0, let id, let index = firstIndex(where: { $0.id == id }) else { return 0 }
+        return index / pageSize
     }
 }
 

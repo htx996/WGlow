@@ -9,7 +9,9 @@ struct DiagnosticsView: View {
         VStack(spacing: 0) {
             Form {
                 Section {
-                    LabeledContent("屏幕采集", value: String(format: "%d 路 · %.0f fps", controller.activeStreamCount, controller.latestCaptureFPS))
+                    LabeledContent("屏幕采集", value: controller.isCapturing
+                        ? String(format: "%d 路 · %.0f fps", controller.activeStreamCount, controller.latestCaptureFPS)
+                        : (controller.captureRequested ? "启动中" : "待机"))
                     if let error = controller.displayWaitMessage ?? controller.globalError {
                         Text(error).foregroundStyle(.orange)
                     } else if !controller.isCapturing {
@@ -21,7 +23,9 @@ struct DiagnosticsView: View {
                     Section(item.name) {
                         LabeledContent("连接状态", value: !item.isEnabled ? "已停用" :
                             (state.stage.isEmpty ? "待机" : state.stage))
-                        if let error = state.lastError { Text(error).foregroundStyle(.red) }
+                        if let error = state.lastError {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    }
                         if item.backendKind == .wled {
                             LabeledContent("信号源", value: controller.activeSource(for: item.id).rawValue)
                             LabeledContent("WebSocket", value: state.socketConnected ? "已连接" : "未连接")
@@ -31,8 +35,9 @@ struct DiagnosticsView: View {
                             LabeledContent("发送", value: String(format: "%.0f fps · 累计丢帧 %d", data.sentFPS, data.droppedFrames))
                             LabeledContent("检测到的黑边", value: data.detectedBorder.isZero ? "无" : data.detectedBorder.description)
                             if let median = data.latencyMedianMs, let p95 = data.latencyP95Ms {
-                                LabeledContent("采集回调至本机发送完成",
+                                LabeledContent("本机发送延迟",
                                                value: String(format: "中位 %.1f ms · P95 %.1f ms", median, p95))
+                                    .help("从采集回调到本机发送完成，不含网络和灯带响应时间。")
                                 LabeledContent("发送抖动（P95 − 中位数）",
                                                value: String(format: "%.2f ms", data.latencyHistory.last ?? 0))
                                 JitterChart(values: data.latencyHistory)
@@ -47,7 +52,7 @@ struct DiagnosticsView: View {
             HStack {
                 Text("导出时排除画面、设备名称和网络地址。").font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Button("导出脱敏诊断…") { controller.exportDiagnostics() }
+                Button("导出脱敏诊断…", systemImage: "square.and.arrow.up") { controller.exportDiagnostics() }
                     .disabled(controller.isCapturing && metrics.outputs.isEmpty)
             }
             .padding()
@@ -86,14 +91,19 @@ struct EffectsView: View {
                             Picker("灯带", selection: Binding(get: { device.id }, set: { selection.id = $0 })) {
                                 ForEach(devices) { item in Text(item.name).tag(item.id) }
                             }
+                            .lineLimit(1)
+                            .help(device.name)
                         } else {
-                            Text(device.name).font(.headline)
+                            Text(device.name).font(.headline).lineLimit(1).truncationMode(.middle).help(device.name)
                         }
                         Spacer()
                         if controller.canResumeSync(for: device.id) {
-                            Button("恢复同步") { Task { await controller.resumeLiveStream(id: device.id) } }
+                            Button("恢复同步", systemImage: "display") {
+                                Task { await controller.resumeLiveStream(id: device.id) }
+                            }.fixedSize()
                         }
-                        Button("刷新") { Task { await controller.refreshDeviceInfo(for: device.id) } }
+                        DeviceRefreshButton(controller: controller, id: device.id)
+                            .id(device.id).fixedSize()
                     }
                     if let error = state.lastError { Text(error).foregroundStyle(.red) }
                 }
@@ -130,6 +140,7 @@ struct HardwareBrightness: View {
 
     var body: some View {
         let value = draft.value ?? max(1, brightness)
+        let percent = max(1, Int((Double(value) * 100 / 255).rounded()))
         HStack(spacing: 8) {
             if showTitle { Text("硬件亮度") }
             else { Image(systemName: "sun.max").foregroundStyle(.secondary) }
@@ -140,8 +151,9 @@ struct HardwareBrightness: View {
                 draft.editing = editing
                 if editing { draft.pending?.cancel() } else { commit(delay: false) }
             })
-            .accessibilityLabel("灯带硬件亮度")
-            Text("\(max(1, Int((Double(value) * 100 / 255).rounded())))%")
+            .accessibilityLabel("\(device.name)硬件亮度")
+            .accessibilityValue("\(percent)%")
+            Text("\(percent)%")
                 .font(.callout.monospacedDigit()).frame(width: 42, alignment: .trailing)
         }
         .help("调节整条灯带的硬件亮度")

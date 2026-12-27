@@ -80,6 +80,7 @@ struct MenuBarView: View {
     }
 
     private var statusText: String {
+        if !controller.config.instances.contains(where: \.isEnabled) { return "未启用设备" }
         if controller.isWaitingForResume { return "已暂停" }
         if controller.displayWaitMessage != nil { return "等待显示器" }
         if controller.isCapturing {
@@ -117,6 +118,8 @@ struct MenuBarView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(stopping ? .red : .accentColor)
+            .disabled(!stopping && !controller.config.instances.contains(where: \.isEnabled))
+            .help(stopping ? "停止屏幕同步" : "开始屏幕同步")
         }
     }
 
@@ -169,6 +172,7 @@ struct MenuBarView: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.checkbox)
+                    .help("让\(inst.name)参与同步")
                 }
                 if controller.config.instances.count > 1 {
                     Circle().fill(instanceStatusColor(inst: inst, state: state)).frame(width: 7, height: 7)
@@ -177,29 +181,18 @@ struct MenuBarView: View {
                 Text(inst.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(inst.name)
 
                 Spacer()
 
-                if inst.backendKind == .wled, let info = state.wledInfo {
-                    Button {
-                        Task { await controller.setWLEDPower(id: inst.id, on: !info.isOn) }
-                    } label: {
-                        Image(systemName: "power")
-                            .foregroundStyle(info.isOn ? .green : .secondary)
-                            .feedback(for: info.isOn)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("\(inst.name)电源")
-                    .accessibilityValue(info.isOn ? "已打开" : "已关闭")
-                    .accessibilityHint(info.isOn ? "关闭 WLED" : "打开 WLED")
-                    .help(info.isOn ? "关闭 WLED" : "打开 WLED")
-                }
-
                 if state.lastError != nil || (inst.backendKind == .wled && state.wledInfo == nil) {
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        Task { await controller.refreshDeviceInfo(for: instID) }
-                    }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    DeviceRefreshButton(controller: controller, id: instID)
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+                if inst.backendKind == .wled, let info = state.wledInfo {
+                    DevicePowerSwitch(controller: controller, device: inst, isOn: info.isOn)
+                        .labelsHidden()
                 }
             }
             if controller.config.instances.count > 1 && inst.isEnabled && !state.stage.isEmpty && state.stage != "同步中" {
@@ -283,7 +276,8 @@ struct MenuBarView: View {
         return VStack(alignment: .leading, spacing: 10) {
             // 纯色快捷条
             HStack(spacing: 8) {
-                Text("纯色")
+                Label("纯色", systemImage: "paintpalette")
+                    .help("应用到所有已启用的设备")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -297,11 +291,14 @@ struct MenuBarView: View {
                 }
             }
 
-            if let device = wled.first {
+            if let deviceID = controller.config.menuEffectsDeviceID {
                 HStack {
-                    Text("特效").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Label("特效", systemImage: "sparkles")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .help("应用到所有已启用的 WLED 灯带")
                     Spacer()
-                    Button("更多…") { onEffects(device.id) }
+                    Button("更多…") { onEffects(deviceID) }
                         .buttonStyle(.link).controlSize(.small)
                         .accessibilityLabel("更多特效")
                         .help("浏览和搜索 WLED 特效")
@@ -384,13 +381,12 @@ struct MenuBarView: View {
 
     private var footerSection: some View {
         HStack {
-            Button("设置", action: onOpenApp).controlSize(.small)
+            Button("设置", systemImage: "gearshape", action: onOpenApp).controlSize(.small)
                 .help("打开 WGlow 设置")
             Spacer()
-            Button("退出") {
-                onQuit()
-            }
-            .controlSize(.small)
+            Button("退出", systemImage: "rectangle.portrait.and.arrow.right", action: onQuit)
+                .controlSize(.small)
+                .help("退出 WGlow")
         }
     }
 

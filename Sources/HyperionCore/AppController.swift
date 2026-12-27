@@ -317,6 +317,7 @@ public final class AppController: ObservableObject {
     @Published public var cornerWizardError: String?
     /// 添加 WLED 实例弹窗与局域网扫描状态
     @Published public var isPresentingAddWLEDSheet = false
+    @Published public private(set) var hasStartedWLEDScan = false
     @Published public var isScanningWLED = false
     @Published public var discoveredWLEDDevices: [WLEDDiscoveredDevice] = []
     @Published public var manualWLEDHost: String = "" {
@@ -730,7 +731,7 @@ public final class AppController: ObservableObject {
     }
 
     public func removeInstance(id: UUID) {
-        guard config.instances.count > 1 else { return }
+        guard config.instances.count > 1, config.instances.contains(where: { $0.id == id }) else { return }
         if locatingInstanceID == id {
             stopStartLEDLocator()
         }
@@ -764,6 +765,7 @@ public final class AppController: ObservableObject {
     // MARK: - Add WLED Instance (LAN Discovery & Manual IP)
 
     public func presentAddWLEDSheet(autoScan: Bool = true) {
+        hasStartedWLEDScan = false
         discoveredWLEDDevices.removeAll()
         manualWLEDHost = ""
         manualWLEDDDPPort = 4048
@@ -789,6 +791,7 @@ public final class AppController: ObservableObject {
     }
 
     public func startWLEDScan() {
+        hasStartedWLEDScan = true
         discoveryTask?.cancel()
         discoveredWLEDDevices.removeAll()
         isScanningWLED = true
@@ -2152,8 +2155,13 @@ public final class AppController: ObservableObject {
                 }
             }
         case .hyperion:
+            func stillCurrent() -> Bool {
+                generation == lifecycleGeneration &&
+                    config.instances.contains { $0.id == id && $0.backendKind == .hyperion && $0.hyperion == inst.hyperion }
+            }
             do {
                 let info = try await hyperionJSONRPCClient.fetchServerInfo(config: inst.hyperion)
+                guard stillCurrent() else { return }
                 updateRuntime(id: id) {
                     $0.hyperionInfo = info
                     $0.lastError = nil
@@ -2162,6 +2170,7 @@ public final class AppController: ObservableObject {
                     hyperionAdjustmentDraft = adj
                 }
             } catch {
+                guard stillCurrent() else { return }
                 updateRuntime(id: id) {
                     $0.lastError = error.wglowMessage
                 }
