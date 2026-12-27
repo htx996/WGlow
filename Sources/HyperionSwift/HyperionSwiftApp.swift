@@ -294,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func openDiagnostics() {
         if diagnosticsWindow == nil {
-            diagnosticsWindow = auxiliaryWindow("诊断与性能", content:
+            diagnosticsWindow = auxiliaryWindow("诊断", content:
                 DiagnosticsView(controller: controller, metrics: controller.diagnostics))
         }
         if let win = diagnosticsWindow {
@@ -380,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             statusText = message
         } else if controller.isCapturing {
             let enabledCount = controller.config.instances.filter(\.isEnabled).count
-            statusText = String(format: "%d 台设备同步中 · %.0f fps", enabledCount, controller.latestCaptureFPS)
+            statusText = "已启用 \(enabledCount) 台设备"
         } else {
             statusText = "已待机"
         }

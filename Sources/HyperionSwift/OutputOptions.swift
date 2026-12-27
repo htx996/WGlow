@@ -105,25 +105,6 @@ struct OutputOptions: View {
     }
 }
 
-struct JitterChart: View {
-    let values: [Double]
-    var body: some View {
-        Canvas { context, size in
-            let ceiling = max(1, values.max() ?? 1)
-            var path = Path()
-            for (index,value) in values.enumerated() {
-                let x = size.width * Double(60-values.count+index) / 59
-                let point = CGPoint(x: x, y: (size.height-2)*(1-value/ceiling)+1)
-                if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-            }
-            context.stroke(path, with: .color(.accentColor), lineWidth: 2)
-        }
-        .frame(height: 48)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-        .accessibilityLabel("最近 60 次发送抖动采样")
-    }
-}
-
 private struct SegmentEditor: View {
     @Binding var profile: SegmentProfile
     let remove: () -> Void

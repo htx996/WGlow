@@ -1,4 +1,5 @@
 // Build with swiftc -O -whole-module-optimization -parse-as-library Sources/HyperionCore/*.swift scripts/measure_output.swift -o /tmp/WGlowMeasure
+// Add --latency to collect WLED completion samples for up to ten seconds.
 // Runs locally. Use --screen only with existing screen recording permission.
 // No image or LED payload is saved. All UDP destinations are bound to loopback.
 import Foundation
@@ -51,6 +52,16 @@ private func usage() -> (Double, Double) {
     getrusage(RUSAGE_SELF, &ru)
     let cpu = Double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) + Double(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec)/1e6
     return (cpu, Double(ru.ru_maxrss)/1048576)
+}
+
+private func wakeups() -> (interrupt: UInt64, idle: UInt64)? {
+    var info = rusage_info_v4()
+    let result = withUnsafeMutablePointer(to: &info) { pointer in
+        pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+        }
+    }
+    return result == 0 ? (info.ri_interrupt_wkups, info.ri_pkg_idle_wkups) : nil
 }
 
 private func stats(_ numbers: [Double]) -> String {
@@ -135,6 +146,14 @@ private func stats(_ numbers: [Double]) -> String {
             } else { submit(base,row) }
         }
         let start = DispatchTime.now().uptimeNanoseconds
+        let measureLatency = CommandLine.arguments.contains("--latency")
+        if measureLatency {
+            for client in clients {
+                client.setFrameCounting(true)
+                client.beginLatencyTest(start: start, deadline: start + 10_000_000_000)
+            }
+        }
+        let initialWakeups = wakeups()
         let before = usage().0
         if screen {
             stream.onFrame = { buffer in
@@ -164,14 +183,21 @@ private func stats(_ numbers: [Double]) -> String {
         try await Task.sleep(nanoseconds: 60_000_000)
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds-start)/1e9
         let after = usage()
+        if let initialWakeups, let final = wakeups() {
+            print("interrupt_wakeups", final.interrupt - initialWakeups.interrupt, "package_idle_wakeups", final.idle - initialWakeups.idle)
+        }
         let frames = lock.withLock { starts }
         let rx = inputs.map { input in input.queue.sync { input.times } }
         let errors = inputs.map { input in input.queue.sync { input.invalid } }
         print(String(format:"duration %.2fs cpu %.2f%% peakRSS %.2fMiB",elapsed,(after.0-before)/elapsed*100,after.1))
         print("frames",frames.count,"packets",rx.map(\.count),"invalid",errors)
         for client in clients {
-            if let v = client.measuredLatency() { print(String(format:"callback-to-send median/p95 ms %.3f/%.3f",v.median,v.p95)) }
-            print("delivery", client.deliveryCounters())
+            let summary = client.finishLatencyTest()
+            if let v = summary {
+                print(String(format:"callback-to-send median/p95 ms %.3f/%.3f",v.median,v.p95), "samples", v.count)
+            }
+            precondition(measureLatency || summary == nil)
+            if measureLatency { print("delivery", client.deliveryCounters()) }
             await client.stopAndWait()
         }
         if !screen && rx.allSatisfy({ $0.count == frames.count }) {

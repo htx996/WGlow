@@ -5,42 +5,6 @@ import CoreVideo
 import CoreGraphics
 import Network
 
-public struct OutputMetrics: Equatable, Sendable {
-    public var latencyHistory = [Double]()
-    public var latencyMedianMs: Double?
-    public var latencyP95Ms: Double?
-    public var sentFPS: Double = 0
-    public var droppedFrames: Int = 0
-    public var resolution: String = "-"
-    public var detectedBorder: DetectedBorder = .zero
-
-    mutating func recordLatency(_ stats: (median: Double, p95: Double)?) {
-        latencyMedianMs = stats?.median
-        latencyP95Ms = stats?.p95
-        guard let stats else { return }
-        latencyHistory.append(max(0, stats.p95 - stats.median))
-        if latencyHistory.count > 60 { latencyHistory.removeFirst() }
-    }
-}
-
-/// Only the diagnostics window observes this object. Publishing one snapshot
-/// must never invalidate settings, the popover or the status item.
-@MainActor
-public final class DiagnosticsModel: ObservableObject {
-    @Published public private(set) var outputs: [UUID: OutputMetrics] = [:]
-    public var isVisible = false {
-        didSet { if !isVisible { reset() } }
-    }
-
-    func publish(_ values: [UUID: OutputMetrics]) {
-        if isVisible { outputs = values }
-    }
-
-    func reset() {
-        if !outputs.isEmpty { outputs.removeAll() }
-    }
-}
-
 public struct InstanceRuntimeState: Equatable, Sendable {
     public var stage = ""
     public var socketConnected = false
@@ -351,9 +315,6 @@ public final class AppController: ObservableObject {
     /// 重命名实例弹窗状态
     @Published public var renamingInstanceID: UUID?
     @Published public var renameDraft: String = ""
-    /// A standalone menu needs border changes but no latency chart updates.
-    /// The native context menu can open without a visible SwiftUI view.
-    public private(set) var latestCaptureFPS: Double = 0
     /// 当缺少屏幕录制权限时回调 UI 层弹出引导窗口
     public var onPermissionRequired: (() -> Void)?
 
@@ -541,13 +502,21 @@ public final class AppController: ObservableObject {
         calibrationReport = "已按往返时间中位数的一半估算补偿。重启采集后生效。"
     }
 
+    func diagnosticReport() -> String {
+        health.report + config.instances.enumerated().map { index, item in
+            var line = "output \(index + 1) enabled=\(item.isEnabled) ws=\(state(for: item.id).socketConnected)"
+            if let live = diagnostics.outputs[item.id] {
+                line += String(format: " fps=%.1f drops=%d", live.sentFPS, live.droppedFrames)
+            }
+            if let test = diagnostics.results[item.id] { line += "\ntest \(index + 1) " + test.report }
+            return line
+        }.joined(separator: "\n")
+    }
+
     public func exportDiagnostics() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "WGlow-diagnostics.txt"
-        let report = health.report + config.instances.enumerated().map { index, item in
-            let rt = diagnostics.outputs[item.id] ?? OutputMetrics()
-            return "output \(index+1) enabled=\(item.isEnabled) ws=\(state(for: item.id).socketConnected) fps=\(Int(rt.sentFPS)) drops=\(rt.droppedFrames) p95ms=\(Int(rt.latencyP95Ms ?? 0))"
-        }.joined(separator: "\n")
+        let report = diagnosticReport()
         if panel.runModal() == .OK, let url = panel.url {
             do { try report.write(to: url, atomically: true, encoding: .utf8) }
             catch { globalError = "无法导出诊断文件。" }
@@ -558,12 +527,10 @@ public final class AppController: ObservableObject {
     private var recoveryTask: Task<Void, Never>?
     private var recoveryDelay: TimeInterval = 1
 
-    private let statsLock = NSLock()
-    private var capturedCountWindow = 0
-    private var sentCountByInstance: [UUID: Int] = [:]
-    private var droppedCountByInstance: [UUID: Int] = [:]
-    private var latestResolutionByInstance: [UUID: String] = [:]
-    private var latestBorderByInstance: [UUID: DetectedBorder] = [:]
+    private let counters = FrameCounters()
+    private var previousStats: FrameSnapshot?
+    private var performanceStart: FrameSnapshot?
+    private var performanceTask: Task<Void, Never>?
 
     private var statsTimer: Timer?
     private var powerGate = CapturePowerGate()
@@ -599,6 +566,7 @@ public final class AppController: ObservableObject {
         powerGate.observe(.lock(session.locked), input: [])
         if session.onConsole == false { powerGate.observe(.inactiveSession(true), input: []) }
         powerGate.observe(.displaySleep(CGDisplayIsAsleep(CGMainDisplayID()) != 0), input: [])
+        diagnostics.visibilityChanged = { [weak self] _ in self?.updateStatsTimerState() }
         updateStatsTimerState()
     }
 
@@ -1150,15 +1118,7 @@ public final class AppController: ObservableObject {
             return
         }
 
-        if !incremental {
-            statsLock.withLock {
-                capturedCountWindow = 0
-                sentCountByInstance.removeAll()
-                droppedCountByInstance.removeAll()
-                latestResolutionByInstance.removeAll()
-                latestBorderByInstance.removeAll()
-            }
-        }
+        if !incremental { counters.reset(collecting: false, clearDrops: true) }
 
         // 1. 启动各个实例的输出端
         var newPushedParams: [UUID: PushedWLEDParams] = [:]
@@ -1268,9 +1228,6 @@ public final class AppController: ObservableObject {
                             self.updateRuntime(id: inst.id) { $0.status = status }
                         }
                     }
-                    wledClient.onFrameSent = { [weak self] in
-                        self?.recordSentFrame(id: inst.id)
-                    }
                     wledClient.start(
                         server: inst.wled,
                         calibration: inst.calibration,
@@ -1292,12 +1249,8 @@ public final class AppController: ObservableObject {
                             self.updateRuntime(id: inst.id) { $0.status = status }
                         }
                     }
-                    flatBufferClient.onFrameSent = { [weak self] in
-                        self?.recordSentFrame(id: inst.id)
-                    }
-                    flatBufferClient.onFrameDropped = { [weak self] in
-                        self?.recordDroppedFrame(id: inst.id)
-                    }
+                    flatBufferClient.onFrameSent = { [counters, id = inst.id] in counters.sent(id) }
+                    flatBufferClient.onFrameDropped = { [counters, id = inst.id] in counters.dropped(id) }
                     flatBufferClient.start(config: inst.hyperion)
                 }
             }
@@ -1514,6 +1467,7 @@ public final class AppController: ObservableObject {
     }
 
     private func invalidate(_ group: SharedStreamGroup, reason: String) {
+        cancelPerformanceCheck()
         guard captureRequested else { return }
         for id in group.memberInstanceIDs where runners[id] != nil && !group.retired.contains(id) && !state(for: id).isPausedForOverride {
             health.add(.captureFailed, id)
@@ -1550,6 +1504,7 @@ public final class AppController: ObservableObject {
     }
 
     private func retryOutputs(_ generation: UInt64) async {
+        cancelPerformanceCheck()
         let wanted = retryIDs
         retryIDs.removeAll()
         for id in wanted {
@@ -1653,6 +1608,7 @@ public final class AppController: ObservableObject {
     }
 
     private func stopCaptureInternal(power: WLEDReleasePower, generation: UInt64, explicitStop: Bool) async {
+        cancelPerformanceCheck()
         notifications.removeAll()
         observations.removeAll()
         needsCheck.removeAll()
@@ -1667,8 +1623,7 @@ public final class AppController: ObservableObject {
         lastPushedWLEDParams.removeAll()
         isCapturing = false
         activeStreamCount = 0
-        latestCaptureFPS = 0
-        diagnostics.reset()
+        resetStatistics()
         // 先停输出，再释放设备，避免停止过程中继续覆盖原始状态。
         for runner in existingRunners { await runner.stopAndWait() }
         for group in existingGroups { await group.captureManager.stop() }
@@ -1727,14 +1682,8 @@ public final class AppController: ObservableObject {
                 border = processor.detectActiveBorder(baseAddress: address, width: width, height: height,
                                                       bytesPerRow: stride, config: cfg, pqExposure: exposure)
             }
-            let resolution = group.resolutionString(width: width, height: height, hdr: hdr && (cfg.dynamicRange != .automatic || processor.detectedHDR))
-            statsLock.withLock {
-                capturedCountWindow += 1
-                for id in memberIDs {
-                    latestResolutionByInstance[id] = resolution
-                    latestBorderByInstance[id] = border
-                }
-            }
+            counters.capture(memberIDs, border: border, resolution: group.resolutionString(
+                width: width, height: height, hdr: hdr && (cfg.dynamicRange != .automatic || processor.detectedHDR)))
             for client in group.wledRunners {
                 client.submitLockedBGRABuffer(baseAddress: address, srcWidth: width, srcHeight: height,
                     bytesPerRow: stride, border: border, hdr: hdr && exposure == nil ? processor.hdrFloat : nil,
@@ -1760,23 +1709,13 @@ public final class AppController: ObservableObject {
     private func updateRuntime(id: UUID, _ mutate: (inout InstanceRuntimeState) -> Void) {
         var rt = runtimeStates[id] ?? InstanceRuntimeState()
         mutate(&rt)
+        if rt.isPausedForOverride && performanceStart?.totals[id] != nil { cancelPerformanceCheck() }
         if runtimeStates[id] != rt { runtimeStates[id] = rt }
     }
 
-    private func recordSentFrame(id: UUID) {
-        statsLock.withLock {
-            sentCountByInstance[id, default: 0] += 1
-        }
-    }
-
-    private func recordDroppedFrame(id: UUID) {
-        statsLock.withLock {
-            droppedCountByInstance[id, default: 0] += 1
-        }
-    }
-
     private func updateStatsTimerState() {
-        if isCapturing {
+        resetStatistics()
+        if isCapturing && (diagnostics.isVisible || runners.values.contains(where: { $0.wledClient != nil })) {
             if statsTimer == nil {
                 let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
@@ -1921,6 +1860,7 @@ public final class AppController: ObservableObject {
     }
 
     private func reconnect(_ id: UUID, reason: String) {
+        cancelPerformanceCheck()
         runners[id]?.stop()
         offlineIDs.insert(id)
         retryIDs.insert(id)
@@ -1932,43 +1872,118 @@ public final class AppController: ObservableObject {
         config.instances.first(where: { $0.id == id })?.wled.policy ?? SourcePolicy()
     }
 
+    // The ownership watchdog must run even when all UI is hidden.
     private func tickStatsTimer() {
+        guard isCapturing else { return }
         checkWLEDOwnership()
-        guard diagnostics.isVisible else {
-            latestCaptureFPS = statsLock.withLock {
-                let count = capturedCountWindow
-                capturedCountWindow = 0
-                sentCountByInstance.removeAll(keepingCapacity: true)
-                return Double(count)
-            }
-            return
-        }
-
-        let snap = statsLock.withLock {
-            let cap = capturedCountWindow
-            let sent = sentCountByInstance
-            let dropped = droppedCountByInstance
-            let res = latestResolutionByInstance
-            let border = latestBorderByInstance
-            capturedCountWindow = 0
-            sentCountByInstance.removeAll(keepingCapacity: true)
-            return (cap, sent, dropped, res, border)
-        }
-
-        latestCaptureFPS = Double(snap.0)
+        guard diagnostics.isVisible, let before = previousStats else { return }
+        let current = diagnosticSnapshot()
+        let elapsed = current.elapsed(since: before)
+        guard elapsed >= 0.25 else { return }
+        previousStats = current
         var updates = [UUID: OutputMetrics]()
-        for inst in config.instances {
-            var rt = diagnostics.outputs[inst.id] ?? OutputMetrics()
-            rt.sentFPS = Double(snap.1[inst.id] ?? 0)
-            let stats = runners[inst.id]?.wledClient?.measuredLatency()
-            rt.recordLatency(stats)
-            let counts = runners[inst.id]?.wledClient?.deliveryCounters()
-            rt.droppedFrames = (snap.2[inst.id] ?? 0) + (counts?.coalesced ?? 0) + (counts?.expired ?? 0)
-            if let r = snap.3[inst.id] { rt.resolution = r }
-            if let b = snap.4[inst.id] { rt.detectedBorder = b }
-            updates[inst.id] = rt
+        for (id, sample) in current.totals {
+            if let baseline = before.totals[id] {
+                updates[id] = sample.metrics(since: baseline, seconds: elapsed)
+            }
         }
         diagnostics.publish(updates)
+        if let start = performanceStart {
+            let remaining = max(1, Int(ceil(Double(DiagnosticsModel.testDuration) - current.elapsed(since: start))))
+            if remaining != diagnostics.remaining { diagnostics.remaining = remaining }
+        }
+    }
+
+    private func diagnosticSnapshot() -> FrameSnapshot {
+        let values = counters.snapshot()
+        var snapshot = FrameSnapshot(time: DispatchTime.now().uptimeNanoseconds, totals: [:])
+        for (id, runner) in runners {
+            var total = values[id] ?? FrameTotals()
+            if let delivery = runner.wledClient?.deliveryCounters() {
+                total.sent = delivery.sent
+                total.dropped += delivery.coalesced + delivery.expired
+            }
+            snapshot.totals[id] = total
+        }
+        return snapshot
+    }
+
+    private func resetStatistics() {
+        cancelPerformanceCheck()
+        let collect = diagnostics.isVisible && isCapturing
+        counters.reset(collecting: collect)
+        for runner in runners.values { runner.wledClient?.setFrameCounting(collect) }
+        previousStats = collect ? diagnosticSnapshot() : nil
+        diagnostics.reset()
+    }
+
+    private var testableIDs: Set<UUID> {
+        Set(config.instances.compactMap { item in
+            guard item.isEnabled, runners[item.id] != nil, !retryIDs.contains(item.id),
+                  locatingInstanceID != item.id, !state(for: item.id).isPausedForOverride else { return nil }
+            return item.id
+        })
+    }
+
+    public func captureDisplay(for id: UUID) -> DisplayInfo? {
+        guard let group = streamGroups.values.first(where: {
+            $0.memberInstanceIDs.contains(id) && !$0.retired.contains(id)
+        }) else { return nil }
+        return displays.first { $0.id == group.signature.displayID }
+    }
+
+    public var canTestPerformance: Bool {
+        isCapturing && !testableIDs.isEmpty
+    }
+
+    public func startPerformanceCheck() {
+        guard diagnostics.isVisible, canTestPerformance, performanceStart == nil else { return }
+        let ids = testableIDs
+        var baseline = diagnosticSnapshot()
+        baseline.totals = baseline.totals.filter { ids.contains($0.key) }
+        performanceStart = baseline
+        diagnostics.results = [:]
+        diagnostics.remaining = DiagnosticsModel.testDuration
+        let deadline = baseline.time + UInt64(DiagnosticsModel.testDuration) * 1_000_000_000
+        for id in ids {
+            runners[id]?.wledClient?.beginLatencyTest(start: baseline.time, deadline: deadline)
+        }
+        performanceTask = Task { @MainActor [weak self] in
+            let now = DispatchTime.now().uptimeNanoseconds
+            do { if now < deadline { try await Task.sleep(nanoseconds: deadline - now) } }
+            catch { return }
+            guard !Task.isCancelled, let self, self.performanceStart?.time == baseline.time else { return }
+            self.completePerformanceCheck()
+        }
+    }
+
+    public func cancelPerformanceCheck() {
+        guard let start = performanceStart else { return }
+        performanceTask?.cancel()
+        performanceTask = nil
+        performanceStart = nil
+        for id in start.totals.keys { runners[id]?.wledClient?.cancelLatencyTest() }
+        diagnostics.remaining = 0
+    }
+
+    private func completePerformanceCheck() {
+        guard let before = performanceStart, diagnostics.isVisible, canTestPerformance,
+              Set(before.totals.keys).isSubset(of: testableIDs) else {
+            cancelPerformanceCheck()
+            return
+        }
+        let current = diagnosticSnapshot()
+        var results = [UUID: PerformanceResult]()
+        for (id, start) in before.totals {
+            let latency = runners[id]?.wledClient?.finishLatencyTest()
+            guard let end = current.totals[id] else { continue }
+            results[id] = PerformanceResult(from: start, to: end,
+                seconds: current.elapsed(since: before), latency: latency)
+        }
+        performanceStart = nil
+        performanceTask = nil
+        diagnostics.remaining = 0
+        diagnostics.results = results
     }
 
     // MARK: - Power and user-presence lifecycle
@@ -2002,6 +2017,7 @@ public final class AppController: ObservableObject {
     deinit {
         for (center, token) in observers { center.removeObserver(token) }
         statsTimer?.invalidate()
+        performanceTask?.cancel()
         locatorTimer?.invalidate()
         recoveryTask?.cancel()
         resumeTask?.cancel()

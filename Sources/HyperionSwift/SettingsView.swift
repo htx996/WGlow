@@ -301,7 +301,7 @@ struct SettingsView: View {
                     .controlSize(.small)
 
                     Spacer()
-                    Button("诊断与性能…", systemImage: "waveform.path.ecg", action: onDiagnostics)
+                    Button("诊断…", systemImage: "waveform.path.ecg", action: onDiagnostics)
                         .controlSize(.small)
                 }
                 if let msg = controller.configBackupMessage {

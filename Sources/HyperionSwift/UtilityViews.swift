@@ -1,65 +1,6 @@
 import SwiftUI
 import HyperionCore
 
-struct DiagnosticsView: View {
-    @ObservedObject var controller: AppController
-    @ObservedObject var metrics: DiagnosticsModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    LabeledContent("屏幕采集", value: controller.isCapturing
-                        ? String(format: "%d 路 · %.0f fps", controller.activeStreamCount, controller.latestCaptureFPS)
-                        : (controller.captureRequested ? "启动中" : "待机"))
-                    if let error = controller.displayWaitMessage ?? controller.globalError {
-                        Text(error).foregroundStyle(.orange)
-                    } else if !controller.isCapturing {
-                        Text("开始同步后显示实时数据。").foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(controller.config.instances) { item in
-                    let state = controller.state(for: item.id)
-                    Section(item.name) {
-                        LabeledContent("连接状态", value: !item.isEnabled ? "已停用" :
-                            (state.stage.isEmpty ? "待机" : state.stage))
-                        if let error = state.lastError {
-                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                    }
-                        if item.backendKind == .wled {
-                            LabeledContent("信号源", value: controller.activeSource(for: item.id).rawValue)
-                            LabeledContent("WebSocket", value: state.socketConnected ? "已连接" : "未连接")
-                        }
-                        if let data = metrics.outputs[item.id], item.isEnabled, controller.isCapturing {
-                            LabeledContent("画面", value: data.resolution)
-                            LabeledContent("发送", value: String(format: "%.0f fps · 累计丢帧 %d", data.sentFPS, data.droppedFrames))
-                            LabeledContent("检测到的黑边", value: data.detectedBorder.isZero ? "无" : data.detectedBorder.description)
-                            if let median = data.latencyMedianMs, let p95 = data.latencyP95Ms {
-                                LabeledContent("本机发送延迟",
-                                               value: String(format: "中位 %.1f ms · P95 %.1f ms", median, p95))
-                                    .help("从采集回调到本机发送完成，不含网络和灯带响应时间。")
-                                LabeledContent("发送抖动（P95 − 中位数）",
-                                               value: String(format: "%.2f ms", data.latencyHistory.last ?? 0))
-                                JitterChart(values: data.latencyHistory)
-                            }
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .monospacedDigit()
-            Divider()
-            HStack {
-                Text("导出时排除画面、设备名称和网络地址。").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-                Button("导出脱敏诊断…", systemImage: "square.and.arrow.up") { controller.exportDiagnostics() }
-                    .disabled(controller.isCapturing && metrics.outputs.isEmpty)
-            }
-            .padding()
-        }
-    }
-}
-
 final class EffectsSelection: ObservableObject {
     @Published var id: UUID?
 }

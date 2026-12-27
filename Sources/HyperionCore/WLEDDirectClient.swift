@@ -739,7 +739,6 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var sampleGeneration: UInt64 = 0
     private var pendingTime: UInt64 = 0
     private var latestTime: UInt64 = 0
-    private var timedFrame: UInt64 = 0
     private var epoch: UInt64 = 0
     private struct ScheduledFrame {
         let due: UInt64
@@ -750,6 +749,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
     private var scheduled = [ScheduledFrame]()
     private var deadlineTimer: DispatchSourceTimer?
     struct DeliveryCounters {
+        var sent = 0
         var coalesced = 0
         var expired = 0
         var unchanged = 0
@@ -757,12 +757,33 @@ public final class WLEDDirectClient: @unchecked Sendable {
     }
     private var delivery = DeliveryCounters()
     func deliveryCounters() -> DeliveryCounters { paramLock.withLock { delivery } }
-    private var latencySamples = [Double]()
-    public func measuredLatency() -> (median: Double, p95: Double)? {
-        let values = paramLock.withLock { latencySamples }.sorted()
-        guard !values.isEmpty else { return nil }
-        return (values[values.count/2], values[(values.count*95-1)/100])
+    private var countFrames = false
+    private var latencyProbe: LatencyProbe?
+
+    func setFrameCounting(_ enabled: Bool) {
+        paramLock.withLock {
+            countFrames = enabled
+            delivery.sent = 0
+        }
     }
+
+    func beginLatencyTest(start: UInt64, deadline: UInt64) {
+        paramLock.withLock { latencyProbe = LatencyProbe(start: start, deadline: deadline) }
+    }
+
+    func cancelLatencyTest() {
+        paramLock.withLock { latencyProbe = nil }
+    }
+
+    func finishLatencyTest() -> LatencySummary? {
+        let samples = paramLock.withLock {
+            defer { latencyProbe = nil }
+            return latencyProbe?.samples ?? []
+        }
+        // Sorting happens once, after detaching the buffer from the network queue.
+        return LatencySummary(samples)
+    }
+
     // 仅网络队列使用；与 HTTP 确认所需的异步 UDP 完成证据分开。
     private var hasQueuedInitialScreenFrame = false
     private var reconnectWork: DispatchWorkItem?
@@ -817,7 +838,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.paramLock.withLock {
                 self.route = route
                 self.delivery = DeliveryCounters()
-                self.latencySamples.removeAll()
+                self.latencyProbe = nil
                 self.sampleGeneration &+= 1
                 self.hasPendingRGB = false
                 self.snapshotCalibration = calibration
@@ -833,7 +854,6 @@ public final class WLEDDirectClient: @unchecked Sendable {
             self.latestRGB.removeAll()
             self.latestFloat.removeAll()
             self.latestTime = 0
-            self.timedFrame = 0
             self.invalidateOutput()
             self.reconnectDelay = 1
             self.connectUDP()
@@ -1104,6 +1124,8 @@ public final class WLEDDirectClient: @unchecked Sendable {
         invalidateOutput()
         paramLock.withLock {
             snapshotActive = false
+            latencyProbe = nil
+            countFrames = false
             startupEvidence = nil
             hasPendingRGB = false
             drainScheduled = false
@@ -1360,11 +1382,9 @@ public final class WLEDDirectClient: @unchecked Sendable {
         // Local UDP completion is not a remote acknowledgement. It gates the subsequent HTTP check.
         if isRunning && !pausedForOverride {
             paramLock.withLock {
-                if stamp > timedFrame {
-                    timedFrame = stamp
-                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1_000_000
-                    if latencySamples.count >= 120 { latencySamples.removeFirst() }
-                    latencySamples.append(elapsed)
+                if countFrames { delivery.sent += 1 }
+                if let probe = latencyProbe {
+                    probe.record(stamp: stamp, now: DispatchTime.now().uptimeNanoseconds)
                 }
                 if startupEvidence == nil {
                     var localIP: String?
