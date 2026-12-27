@@ -184,12 +184,6 @@ public final class ImageProcessor: @unchecked Sendable {
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 4, height > 4 else { return .zero }
 
-        let shouldScan = (borderFrameCounter % 4 == 0)
-        if !shouldScan {
-            borderFrameCounter = (borderFrameCounter &+ 1)
-            return lastActiveBorder
-        }
-
         guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return lastActiveBorder }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return lastActiveBorder }
@@ -214,17 +208,17 @@ public final class ImageProcessor: @unchecked Sendable {
         }
         guard width > 4, height > 4 else { return .zero }
 
-        let shouldScan = (borderFrameCounter % 4 == 0)
-        borderFrameCounter = (borderFrameCounter &+ 1)
+        let scheduled = borderFrameCounter % 4 == 0
+        borderFrameCounter &+= 1
+        if !scheduled && !lastActiveBorder.isZero { return lastActiveBorder }
 
-        if shouldScan {
-            lastMeasuredBorder = Self.detectBlackBorderBGRA(
-                baseAddress: baseAddress,
-                width: width,
-                height: height,
-                bytesPerRow: bytesPerRow,
-                config: config.blackBorder, pqExposure: pqExposure
-            )
+        let measured = Self.scanBorderBGRA(
+            baseAddress: baseAddress, width: width, height: height, bytesPerRow: bytesPerRow,
+            config: config.blackBorder, pqExposure: pqExposure,
+            probeOnly: !scheduled, darkHold: lastMeasuredBorder.isUnknown
+        )
+        if scheduled {
+            lastMeasuredBorder = measured
             // 仅把真实测量算作一次证据；每四帧扫描一次，换算时间窗以接近旧配置的帧数。
             var measuredConfig = config.blackBorder
             measuredConfig.consistentFrameCount = (max(1, measuredConfig.consistentFrameCount) - 1) / 4 + 1
@@ -232,7 +226,23 @@ public final class ImageProcessor: @unchecked Sendable {
             measuredConfig.maxInconsistentCount = max(0, measuredConfig.maxInconsistentCount) / 4
             lastActiveBorder = borderProcessor.update(measured: lastMeasuredBorder, config: measuredConfig)
         }
-        return lastActiveBorder
+        return Self.samplingBorder(stable: lastActiveBorder, measured: measured,
+                                   width: width, height: height, config: config.blackBorder)
+    }
+
+    // A newly letterboxed scene can make entire LED rows black while the
+    // 50-frame filter settles. Crop only the current frame on strong evidence.
+    // Never feed this provisional crop back into the debouncer or dark hold.
+    private static func samplingBorder(stable: DetectedBorder, measured: DetectedBorder,
+                                       width: Int, height: Int, config: BlackBorderConfig) -> DetectedBorder {
+        guard stable.isZero, !measured.isUnknown, !measured.isZero else { return stable }
+        func paired(_ a: Int, _ b: Int, _ dimension: Int) -> Bool {
+            min(a, b) - max(0, config.blurRemoveCnt) >= max(3, dimension / 25) && abs(a - b) <= 1
+        }
+        let horizontal = paired(measured.top, measured.bottom, height)
+        let vertical = paired(measured.left, measured.right, width)
+        return DetectedBorder(top: horizontal ? measured.top : 0, bottom: horizontal ? measured.bottom : 0,
+                              left: vertical ? measured.left : 0, right: vertical ? measured.right : 0)
     }
 
     /// 针对 `32BGRA` 像素缓冲区的自动黑边检测（零分配，兼容暗场 unknown、字幕翼部对称与 `blurRemoveCnt` 内缩）。
@@ -244,17 +254,19 @@ public final class ImageProcessor: @unchecked Sendable {
         config: BlackBorderConfig,
         pqExposure: Double? = nil
     ) -> DetectedBorder {
+        scanBorderBGRA(baseAddress: baseAddress, width: width, height: height, bytesPerRow: bytesPerRow,
+                       config: config, pqExposure: pqExposure, probeOnly: false, darkHold: false)
+    }
+
+    private static func scanBorderBGRA(
+        baseAddress: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int,
+        config: BlackBorderConfig, pqExposure: Double?, probeOnly: Bool, darkHold: Bool
+    ) -> DetectedBorder {
         let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
         let stepX = max(1, width / 80)
         let stepY = max(1, height / 45)
         let threshold = config.threshold
-        return detectBlackBorderCore(
-            width: width,
-            height: height,
-            stepX: stepX,
-            stepY: stepY,
-            config: config
-        ) { x, y in
+        func black(_ x: Int, _ y: Int) -> Bool {
             let idx = y * bytesPerRow + x * 4
             if let exposure = pqExposure {
                 let word = UInt32(littleEndian: baseAddress.loadUnaligned(fromByteOffset: idx, as: UInt32.self))
@@ -264,6 +276,22 @@ public final class ImageProcessor: @unchecked Sendable {
             // BGRA 顺序：ptr[idx]=B, +1=G, +2=R
             return ptr[idx] <= threshold && ptr[idx + 1] <= threshold && ptr[idx + 2] <= threshold
         }
+        // Between scheduled scans, skip full scans on a normal desktop or
+        // a dark frame. Use the wings so centered subtitles don't mask bars.
+        if probeOnly {
+            guard width > 4, height > 4 else { return .zero }
+            let x = width / 8, y = height / 8
+            let horizontal = black(x, 0) && black(x, height-1)
+            let vertical = black(0, y) && black(width-1, y)
+            guard horizontal || vertical else { return .zero }
+            if darkHold {
+                let mid = height / 2
+                guard !black(width/2, mid) || !black(width/4, mid) || !black(3*width/4, mid)
+                    || !black(width/2, height/4) || !black(width/2, 3*height/4) else { return .zero }
+            }
+        }
+        return detectBlackBorderCore(width: width, height: height, stepX: stepX, stepY: stepY,
+                                     config: config, isBlackPixel: black)
     }
 
     private static func detectBlackBorderCore(
@@ -537,7 +565,9 @@ public final class ImageProcessor: @unchecked Sendable {
                 height: dstHeight,
                 config: blackBorder
             )
-            activeBorder = borderProcessor.update(measured: measured, config: blackBorder)
+            let stable = borderProcessor.update(measured: measured, config: blackBorder)
+            activeBorder = Self.samplingBorder(stable: stable, measured: measured,
+                                               width: dstWidth, height: dstHeight, config: blackBorder)
 
             if !activeBorder.isZero {
                 let innerW = dstWidth - activeBorder.left - activeBorder.right

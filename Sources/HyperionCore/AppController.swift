@@ -1600,6 +1600,18 @@ public final class AppController: ObservableObject {
         do {
             try await lease.release(using: wledJSONClient, power: finalPower)
             health.add(.release, id)
+            // Only our acknowledged release carries an explicit power command.
+            // If we yielded, another controller owns the light and its power.
+            if generation == lifecycleGeneration, !lease.yielded, manualWrites[id] == nil,
+               config.instances.contains(where: { $0.id == id && $0.backendKind == .wled && lease.record.matches($0.wled) }) {
+                // Discard any earlier device refresh still in flight.
+                manualSequence[id, default: 0] &+= 1
+                updateRuntime(id: id) {
+                    $0.wledInfo?.isOn = finalPower.finalPower(previous: lease.original.isOn)
+                    $0.wledInfo?.isLiveActive = false
+                    $0.wledInfo?.liveSource = nil
+                }
+            }
             finishWLEDRelease(id: id, issuedPower: finalPower, generation: generation)
         } catch let conflict as WLEDRecoveryError {
             deferRecovery(id: id, reason: conflict.localizedDescription)
@@ -1644,11 +1656,17 @@ public final class AppController: ObservableObject {
             }
         }
         for id in runtimeStates.keys {
-            runtimeStates[id]?.isPausedForOverride = false
-            runtimeStates[id]?.stage = ""
-            runtimeStates[id]?.socketConnected = false
-            runtimeStates[id]?.sentFPS = 0
-            runtimeStates[id]?.status = .disconnected
+            updateRuntime(id: id) {
+                $0.isPausedForOverride = false
+                $0.stage = ""
+                $0.socketConnected = false
+                $0.sentFPS = 0
+                $0.droppedFrames = 0
+                $0.latencyHistory.removeAll()
+                $0.latencyMedianMs = nil
+                $0.latencyP95Ms = nil
+                $0.status = .disconnected
+            }
         }
         updateStatsTimerState()
     }
@@ -1826,6 +1844,7 @@ public final class AppController: ObservableObject {
                     var info = self.state(for: id).wledInfo
                     info?.isOn = current.isOn
                     info?.isLiveActive = current.wasLive
+                    info?.liveSource = current.liveMode
                     if let brightness = current.brightness { info?.brightness = brightness }
                     if let segments = current.segments {
                         info?.segments = segments
@@ -2099,15 +2118,19 @@ public final class AppController: ObservableObject {
         let revision = manualSequence[id]
         switch inst.backendKind {
         case .wled:
+            func stillCurrent() -> Bool {
+                generation == lifecycleGeneration && revision == manualSequence[id] &&
+                config.instances.contains { $0.id == id && $0.backendKind == .wled && $0.wled == inst.wled }
+            }
             do {
                 let info = try await wledJSONClient.fetchDeviceInfo(config: inst.wled)
-                guard generation == lifecycleGeneration, revision == manualSequence[id],
-                      config.instances.contains(where: { $0.id == id && $0.wled == inst.wled }) else { return }
+                guard stillCurrent() else { return }
                 updateRuntime(id: id) {
                     $0.wledInfo = info
                     if !$0.needsWLEDLiveTakeover && wledLeases[id]?.yielded != true { $0.lastError = nil }
                 }
             } catch {
+                guard stillCurrent() else { return }
                 updateRuntime(id: id) {
                     $0.lastError = error.wglowMessage
                 }

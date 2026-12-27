@@ -13,6 +13,9 @@ import Foundation
         config.instances[0].wled.host = "127.0.0.1"
         config.instances[0].wled.httpPort = UInt16(args[1])!
         config.instances[0].wled.ddpPort = UInt16(args[2])!
+        let checkPower = ["login", "keepOn", "restoreOn"].contains(args[4])
+        if args[4] == "keepOn" { config.powerPolicy.onStop = .keepOn }
+        if args[4] == "restoreOn" { config.powerPolicy.onStop = .restorePreviousPower }
         let store = try WLEDRecoveryStore(directory: URL(fileURLWithPath: args[3]))
         let offline = ["cancel","return"].contains(args[4])
         if offline { config.instances[0].capture.displayUUID = UUID() }
@@ -93,7 +96,15 @@ import Foundation
                 guard controller.isCapturing else { exit(11) }
             }
         }
+        if checkPower {
+            await controller.refreshDeviceInfo(for: id)
+            guard let info = controller.state(for: id).wledInfo, info.isOn && info.isLiveActive else { exit(21) }
+        }
         await controller.stopCapture()
+        if checkPower {
+            let info = controller.state(for: id).wledInfo
+            guard info?.isOn == (args[4] != "login"), info?.isLiveActive == false, info?.liveSource == nil else { exit(22) }
+        }
         try await Task.sleep(nanoseconds: 1_400_000_000)
         guard !controller.captureRequested && !controller.isCapturing && controller.displayWaitMessage == nil && store.records.isEmpty else { exit(5) }
     }
@@ -183,10 +194,10 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_INET,socke
    self.reply({'success':True})
  with http.server.ThreadingHTTPServer(('127.0.0.1',0),Device) as srv:
   threading.Thread(target=srv.serve_forever,daemon=True).start()
-  for mode in ['login','cancel','return','late','external','manual','automatic','wake','isolated','reboot','loss','cycles']:
+  for mode in ['login','keepOn','restoreOn','cancel','return','late','external','manual','automatic','wake','isolated','reboot','loss','cycles']:
    events.clear()
    start=time.monotonic()
-   state.update(on=False,lor=0,bri=100)
+   state.update(on=mode=='restoreOn',lor=0,bri=100)
    info.update(live=False,uptime=200)
    result=subprocess.run([temp/'BootCheck',str(srv.server_port),str(udp.getsockname()[1]),temp/'state',mode],timeout=200)
    print(mode,events[:14],result.returncode,flush=True)
@@ -196,6 +207,8 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_INET,socke
    if mode=='wake':assert events.count('on')==2 and events.count('off')==2
    if mode=='cycles':assert events.count('off')==51
    if mode=='external':assert state['udpn']['rgrp']==1 and events.count('on')==1 and not state['on'] and state['bri']==74 and 'off' not in events
+   elif mode in ['keepOn','restoreOn']:
+    assert state['on'] and not info['live'] and 'off' not in events and state['udpn']['rgrp']==1
    elif mode=='cancel':assert not events
    else:assert events.index('DDP')<events.index('on')<events.index('off') and state['udpn']['rgrp']==1
 

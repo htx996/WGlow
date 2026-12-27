@@ -62,7 +62,7 @@ public struct WLEDDeviceInfo: Equatable, Sendable {
     public var brightness: Int // 0..255
     public var currentEffectID: Int
     public var isLiveActive: Bool
-    public let liveSource: String?
+    public internal(set) var liveSource: String?
     public let udpSync: WLEDUDPSyncState?
     public let effects: [WLEDEffectItem]
     public var segments: [WLEDSegment] = []
