@@ -544,26 +544,28 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("起始偏移")
                         .frame(width: 60, alignment: .leading)
+                    let offset = Binding<Int>(
+                        get: { controller.config.instances[index].wled.layout.normalizedStartOffset },
+                        set: { controller.config.instances[index].wled.layout.startOffset = $0 }
+                    )
                     Slider(
-                        value: Binding(
-                            get: { Double(controller.config.instances[index].wled.layout.normalizedStartOffset) },
-                            set: { controller.config.instances[index].wled.layout.startOffset = Int($0.rounded()) }
-                        ),
+                        value: Binding(get: { Double(offset.wrappedValue) },
+                                       set: { offset.wrappedValue = Int($0.rounded()) }),
                         in: 0...Double(max(1, totalLEDs - 1))
                     )
                     .disabled(totalLEDs <= 1)
-                    Stepper(
-                        "\(layout.normalizedStartOffset)",
-                        value: Binding(
-                            get: { controller.config.instances[index].wled.layout.normalizedStartOffset },
-                            set: { val in
-                                let wrapped = ((val % totalLEDs) + totalLEDs) % totalLEDs
-                                controller.config.instances[index].wled.layout.startOffset = wrapped
-                            }
-                        ),
-                        in: -1...totalLEDs
-                    )
-                    .frame(width: 78)
+                    EditableIntField(value: offset, maxValue: totalLEDs - 1, alignment: .center, wraps: true)
+                        .frame(width: 62, height: 22)
+                        .accessibilityLabel("起始偏移")
+                        .disabled(totalLEDs <= 1)
+                    Stepper("调整起始偏移", onIncrement: {
+                        offset.wrappedValue = (offset.wrappedValue + 1) % totalLEDs
+                    }, onDecrement: {
+                        offset.wrappedValue = (offset.wrappedValue + totalLEDs - 1) % totalLEDs
+                    })
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(totalLEDs <= 1)
                     Button("归零") {
                         controller.config.instances[index].wled.layout.startOffset = 0
                     }
@@ -610,9 +612,9 @@ struct SettingsView: View {
 
             DisclosureGroup("硬件灯珠数与屏蔽范围") {
                 HStack(spacing: 12) {
-                    labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount)
-                    labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart)
-                    labeledNumberField("黑名单数量", value: $controller.config.instances[index].wled.layout.blacklistCount)
+                    labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount, maxValue: 16384)
+                    labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart, maxValue: 16384)
+                    labeledNumberField("黑名单数量", value: $controller.config.instances[index].wled.layout.blacklistCount, maxValue: 16384)
                 }
                 if layout.leadingBlacklistCount > 0 {
                     HStack(spacing: 8) {
@@ -651,15 +653,15 @@ struct SettingsView: View {
                     in: 0...Double(maxIdx),
                     step: 1
                 )
-                Stepper(
-                    "\(clampedCursor)",
-                    value: Binding(
-                        get: { clampedCursor },
-                        set: { controller.cornerWizardCursor = max(0, min(maxIdx, $0)) }
-                    ),
-                    in: 0...maxIdx
+                let cursor = Binding<Int>(
+                    get: { min(maxIdx, max(0, controller.cornerWizardCursor)) },
+                    set: { controller.cornerWizardCursor = $0 }
                 )
-                .frame(width: 78)
+                EditableIntField(value: cursor, maxValue: maxIdx, alignment: .center)
+                    .frame(width: 62, height: 22)
+                    .accessibilityLabel("游标灯珠")
+                Stepper("调整游标灯珠", value: cursor, in: 0...maxIdx)
+                    .labelsHidden().fixedSize()
                 Text("/ \(maxIdx)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -1271,6 +1273,7 @@ struct SettingsView: View {
             Spacer(minLength: 4)
             EditableIntField(value: value, minValue: minValue, maxValue: maxValue)
                 .frame(width: fieldWidth, height: 22)
+                .accessibilityLabel(title)
         }
     }
 
@@ -1282,83 +1285,6 @@ struct SettingsView: View {
             Text(String(format: format, value.wrappedValue))
                 .monospacedDigit()
                 .frame(width: 44, alignment: .trailing)
-        }
-    }
-}
-
-/// 可彻底清空并重新输入的原生整数输入框（修复 SwiftUI `TextField(value:format:.number)` 无法删空最后一位的问题）。
-private struct EditableIntField: NSViewRepresentable {
-    @Binding var value: Int
-    var minValue: Int = 0
-    var maxValue: Int = 4096
-    var alignment: NSTextAlignment = .right
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeNSView(context: Context) -> NSTextField {
-        let tf = NSTextField()
-        tf.alignment = alignment
-        tf.bezelStyle = .roundedBezel
-        tf.isBezeled = true
-        tf.isEditable = true
-        tf.isSelectable = true
-        tf.focusRingType = .default
-        tf.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        tf.stringValue = String(value)
-        tf.delegate = context.coordinator
-        return tf
-    }
-
-    func updateNSView(_ nsView: NSTextField, context: Context) {
-        context.coordinator.parent = self
-        // 正在编辑时绝不强行覆盖文本，允许用户彻底清空后重新输入
-        if nsView.currentEditor() == nil {
-            let formatted = String(value)
-            if nsView.stringValue != formatted {
-                nsView.stringValue = formatted
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var parent: EditableIntField
-
-        init(_ parent: EditableIntField) {
-            self.parent = parent
-        }
-
-        func controlTextDidChange(_ obj: Notification) {
-            guard let tf = obj.object as? NSTextField else { return }
-            let raw = tf.stringValue
-            // 仅保留数字（支持清空为空字符串）
-            let filtered = raw.filter { $0.isNumber }
-            if filtered != raw {
-                tf.stringValue = filtered
-            }
-            if filtered.isEmpty {
-                return
-            }
-            if let parsed = Int(filtered) {
-                let clamped = max(parent.minValue, min(parent.maxValue, parsed))
-                if parent.value != clamped {
-                    parent.value = clamped
-                }
-            }
-        }
-
-        func controlTextDidEndEditing(_ obj: Notification) {
-            guard let tf = obj.object as? NSTextField else { return }
-            let filtered = tf.stringValue.filter { $0.isNumber }
-            let finalValue: Int
-            if let parsed = Int(filtered) {
-                finalValue = max(parent.minValue, min(parent.maxValue, parsed))
-            } else {
-                finalValue = max(parent.minValue, min(parent.maxValue, parent.value))
-            }
-            parent.value = finalValue
-            tf.stringValue = String(finalValue)
         }
     }
 }
