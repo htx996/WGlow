@@ -8,6 +8,7 @@ struct EditableIntField: NSViewRepresentable {
     var maxValue: Int = 4096
     var alignment: NSTextAlignment = .right
     var wraps = false
+    var onEditingChanged: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -51,7 +52,10 @@ struct EditableIntField: NSViewRepresentable {
         init(_ parent: EditableIntField) { self.parent = parent }
 
         private func apply(_ value: Int) {
-            if original == nil { original = parent.value }
+            if original == nil {
+                original = parent.value
+                parent.onEditingChanged(true)
+            }
             if parent.value != value { parent.value = value }
         }
 
@@ -94,7 +98,10 @@ struct EditableIntField: NSViewRepresentable {
         }
 
         func controlTextDidEndEditing(_ notification: Notification) {
-            defer { original = nil }
+            defer {
+                if original != nil { parent.onEditingChanged(false) }
+                original = nil
+            }
             guard let field = notification.object as? NSTextField else { return }
             let number = parent.clamped(Int(field.stringValue) ?? parent.value)
             if parent.value != number { parent.value = number }

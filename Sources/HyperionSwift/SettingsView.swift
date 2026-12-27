@@ -496,7 +496,9 @@ struct SettingsView: View {
         let layout = controller.config.instances[index].wled.layout
         let instID = controller.config.instances[index].id
         let reportedLEDs = controller.state(for: instID).wledInfo?.ledCount ?? 0
-        let totalLEDs = max(1, layout.totalLEDs)
+        let binding = instanceBinding(instID, \.wled.layout, fallback: layout)
+        let positions = WLEDDDPProtocol.orderedLEDPositions(layout: layout)
+        let physical = WLEDDDPProtocol.activePhysicalIndices(layout: layout)
         let isLocatingEdges = controller.locatingInstanceID == instID && controller.locatorMode == .edges
         let isCornerWizard = controller.locatingInstanceID == instID && controller.locatorMode == .cornerWizard
         let ringCount = controller.cornerWizardRingCount(for: layout)
@@ -504,73 +506,56 @@ struct SettingsView: View {
         return Form {
             Section(layout.mappingSummary) {
                 LEDLayoutPreview(
-                    layout: layout,
+                    layout: layout, positions: positions, physIndices: physical,
                     isLocating: isLocatingEdges || isCornerWizard,
                     isCornerWizard: isCornerWizard,
                     cursorIndex: controller.cornerWizardCursor
                 ) { newBaseIndex in
-                    controller.config.instances[index].wled.layout.startOffset = newBaseIndex
+                    binding.wrappedValue.startOffset = newBaseIndex
                 }
                 .frame(height: 172)
                 .help("点按灯珠设置起始位置")
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
 
+                if !isCornerWizard {
+                    startPositionRow(binding, start: positions.first)
+                        .disabled(physical.isEmpty)
+                }
+
                 HStack(spacing: 10) {
-                    legendDot(.red, text: "上")
-                    legendDot(.green, text: "右")
-                    legendDot(.blue, text: "下")
-                    legendDot(.yellow, text: "左")
-                    legendDot(.white, text: "#0 闪白", bordered: true)
+                    Text("灯带走向")
                     Spacer()
+                    Picker("灯带走向", selection: Binding(
+                        get: { binding.wrappedValue.clockwise },
+                        set: { binding.wrappedValue.setDirection(clockwise: $0) }
+                    )) {
+                        Label("顺时针", systemImage: "arrow.clockwise").tag(true)
+                        Label("逆时针", systemImage: "arrow.counterclockwise").tag(false)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .disabled(isCornerWizard)
+                    Divider().frame(height: 16)
                     Button(isCornerWizard ? "退出向导" : "四角向导") {
                         controller.toggleCornerWizard(for: instID)
                     }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
+                    .fixedSize()
                     .tint(isCornerWizard ? .orange : .accentColor)
                     Button(isLocatingEdges ? "停止定位" : "四边分色定位") {
                         controller.toggleStartLEDLocator(for: instID)
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
+                    .fixedSize()
                     .tint(isLocatingEdges ? .orange : .accentColor)
                 }
 
                 if isCornerWizard {
                     cornerWizardPanel(instID: instID, layout: layout, ringCount: ringCount)
-                }
-
-                HStack(spacing: 8) {
-                    Text("起始偏移")
-                        .frame(width: 60, alignment: .leading)
-                    let offset = Binding<Int>(
-                        get: { controller.config.instances[index].wled.layout.normalizedStartOffset },
-                        set: { controller.config.instances[index].wled.layout.startOffset = $0 }
-                    )
-                    Slider(
-                        value: Binding(get: { Double(offset.wrappedValue) },
-                                       set: { offset.wrappedValue = Int($0.rounded()) }),
-                        in: 0...Double(max(1, totalLEDs - 1))
-                    )
-                    .disabled(totalLEDs <= 1)
-                    EditableIntField(value: offset, maxValue: totalLEDs - 1, alignment: .center, wraps: true)
-                        .frame(width: 62, height: 22)
-                        .accessibilityLabel("起始偏移")
-                        .disabled(totalLEDs <= 1)
-                    Stepper("调整起始偏移", onIncrement: {
-                        offset.wrappedValue = (offset.wrappedValue + 1) % totalLEDs
-                    }, onDecrement: {
-                        offset.wrappedValue = (offset.wrappedValue + totalLEDs - 1) % totalLEDs
-                    })
-                    .labelsHidden()
-                    .fixedSize()
-                    .disabled(totalLEDs <= 1)
-                    Button("归零") {
-                        controller.config.instances[index].wled.layout.startOffset = 0
-                    }
-                    .controlSize(.small)
-                    .disabled(layout.normalizedStartOffset == 0)
                 }
 
                 if reportedLEDs > 0 && reportedLEDs != layout.outputLEDCount {
@@ -580,30 +565,18 @@ struct SettingsView: View {
                 }
             }
 
-            Section("灯珠数量与走向") {
+            Section("四边灯珠数量") {
                 HStack(spacing: 8) {
-                    edgeCount("上边", color: .red, value: $controller.config.instances[index].wled.layout.topCount)
+                    edgeCount(.top, color: .red, layout: binding)
                     Divider()
-                    edgeCount("下边", color: .blue, value: $controller.config.instances[index].wled.layout.bottomCount)
+                    edgeCount(.bottom, color: .blue, layout: binding)
                     Divider()
-                    edgeCount("左边", color: .yellow, value: $controller.config.instances[index].wled.layout.leftCount)
+                    edgeCount(.left, color: .yellow, layout: binding)
                     Divider()
-                    edgeCount("右边", color: .green, value: $controller.config.instances[index].wled.layout.rightCount)
+                    edgeCount(.right, color: .green, layout: binding)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 4)
-                Picker("基准起点角落", selection: Binding(
-                    get: { controller.config.instances[index].wled.layout.startCorner },
-                    set: {
-                        controller.config.instances[index].wled.layout.startCorner = $0
-                        controller.config.instances[index].wled.layout.startOffset = 0
-                    }
-                )) {
-                    ForEach(WLEDStartCorner.allCases) { corner in
-                        Text(corner.displayName).tag(corner)
-                    }
-                }
-                Toggle("顺时针走向", isOn: $controller.config.instances[index].wled.layout.clockwise)
                 DisclosureGroup("取色深度") {
                     sliderRow("上、下边缘", value: $controller.config.instances[index].wled.layout.hDepthRatio, range: 0.02...0.30, format: "%.2f")
                     sliderRow("左、右边缘", value: $controller.config.instances[index].wled.layout.vDepthRatio, range: 0.02...0.30, format: "%.2f")
@@ -731,7 +704,10 @@ struct SettingsView: View {
                             return parts
                         }()
                         let blText = blParts.isEmpty ? "" : " · " + blParts.joined(separator: " / ")
-                        Text("\(calc.clockwise ? "顺时针" : "逆时针") · 上\(calc.topCount)/右\(calc.rightCount)/下\(calc.bottomCount)/左\(calc.leftCount) · 偏移 \(calc.startOffset)\(blText)")
+                        let preview = WLEDLayoutConfig(topCount: calc.topCount, rightCount: calc.rightCount,
+                            bottomCount: calc.bottomCount, leftCount: calc.leftCount, startCorner: calc.startCorner,
+                            clockwise: calc.clockwise, startOffset: calc.startOffset)
+                        Text("\(calc.clockwise ? "顺时针" : "逆时针") · 上\(calc.topCount)/右\(calc.rightCount)/下\(calc.bottomCount)/左\(calc.leftCount) · 起点在\(preview.screenStart?.screenDescription ?? "未知位置")\(blText)")
                             .font(.caption)
                             .foregroundStyle(.green)
                     case .failure(let err):
@@ -770,11 +746,75 @@ struct SettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func edgeCount(_ title: String, color: Color, value: Binding<Int>) -> some View {
-        HStack(spacing: 5) {
+    @ViewBuilder
+    private func startPositionRow(_ layout: Binding<WLEDLayoutConfig>, start: WLEDDDPProtocol.LEDPosition?) -> some View {
+        if let start {
+            let current = layout.wrappedValue
+            let number = Binding<Int>(
+                get: { (layout.wrappedValue.screenStart?.indexInEdge ?? 0) + 1 },
+                set: { layout.wrappedValue.setScreenStart(on: start.edge, number: $0) }
+            )
+            HStack(spacing: 8) {
+                Text("灯带起点")
+                Spacer()
+                Picker("起点所在边", selection: Binding(
+                    get: { start.edge },
+                    set: { layout.wrappedValue.setScreenStart(on: $0, number: 1) }
+                )) {
+                    ForEach([WLEDDDPProtocol.Edge.top, .bottom, .left, .right], id: \.self) { edge in
+                        Text(edge.name).tag(edge).disabled(current.count(on: edge) == 0)
+                    }
+                }
+                .labelsHidden().fixedSize()
+                Text("\(start.edge.countingOrigin)第")
+                EditableIntField(value: number, minValue: 1, maxValue: start.edgeCount, alignment: .center, wraps: true)
+                    .frame(width: 52, height: 22)
+                    .accessibilityLabel("\(start.edge.name)\(start.edge.countingOrigin)第几颗")
+                Stepper("微调起点", onIncrement: {
+                    number.wrappedValue = number.wrappedValue % start.edgeCount + 1
+                }, onDecrement: {
+                    number.wrappedValue = number.wrappedValue == 1 ? start.edgeCount : number.wrappedValue - 1
+                })
+                .labelsHidden().fixedSize()
+                .disabled(start.edgeCount == 1)
+                Text("颗")
+                Divider().frame(height: 16)
+                Menu("移至角落") {
+                    ForEach(WLEDStartCorner.allCases) { corner in
+                        Button(corner.displayName) {
+                            var updated = layout.wrappedValue
+                            updated.startCorner = corner
+                            updated.startOffset = 0
+                            layout.wrappedValue = updated
+                        }
+                    }
+                }
+                .fixedSize()
+                .help("从选定角落沿灯带走向找到第一颗灯珠")
+            }
+        } else {
+            Text("请先填写四边灯珠数量。").foregroundStyle(.secondary)
+        }
+    }
+
+    // Retain the starting position while a multi-digit count is partially typed.
+    private final class CountEdit: ObservableObject {
+        var start: WLEDDDPProtocol.LEDPosition?
+    }
+    @StateObject private var countEdit = CountEdit()
+
+    private func edgeCount(_ edge: WLEDDDPProtocol.Edge, color: Color, layout: Binding<WLEDLayoutConfig>) -> some View {
+        let title = edge.name
+        let value = Binding<Int>(
+            get: { layout.wrappedValue.count(on: edge) },
+            set: { layout.wrappedValue.setCount($0, on: edge, preserving: countEdit.start) }
+        )
+        return HStack(spacing: 5) {
             Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
             Text(title).fixedSize()
-            EditableIntField(value: value, alignment: .center)
+            EditableIntField(value: value, alignment: .center, onEditingChanged: { editing in
+                countEdit.start = editing ? layout.wrappedValue.screenStart : nil
+            })
                 .frame(width: 52, height: 22)
                 .accessibilityLabel("\(title)灯珠数量")
             Stepper("调整\(title)灯珠数量", value: value, in: 0...4096)
@@ -783,18 +823,6 @@ struct SettingsView: View {
                 .accessibilityValue("\(value.wrappedValue) 颗")
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func legendDot(_ color: Color, text: String, bordered: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(color)
-                .overlay(Circle().stroke(bordered ? Color.secondary.opacity(0.7) : Color.clear, lineWidth: 1))
-                .frame(width: 8, height: 8)
-            Text(text)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
     }
 
     // MARK: - Tab 3: Color LUT & Smoothing
@@ -1289,17 +1317,17 @@ struct SettingsView: View {
     }
 }
 
-/// 交互式灯珠布局预览：绘制每颗灯珠的真实顺序与四边分色，支持点击任意灯珠直接设为 #0 起点。
+/// 点选屏幕上的位置，将第一颗未屏蔽的灯珠对齐到该位置。
 struct LEDLayoutPreview: View {
     let layout: WLEDLayoutConfig
+    let positions: [WLEDDDPProtocol.LEDPosition]
+    let physIndices: [Int]
     let isLocating: Bool
     var isCornerWizard: Bool = false
     var cursorIndex: Int = 0
     let onSelectStartBaseIndex: (Int) -> Void
 
     var body: some View {
-        let positions = WLEDDDPProtocol.orderedLEDPositions(layout: layout)
-        let physIndices = WLEDDDPProtocol.activePhysicalIndices(layout: layout)
         GeometryReader { geo in
             let padX: CGFloat = 34
             let padY: CGFloat = 21
@@ -1337,32 +1365,32 @@ struct LEDLayoutPreview: View {
                     .foregroundStyle(.secondary)
                     .position(x: x0 + rectW + 20, y: y0 + rectH / 2)
 
-                // 中心状态说明
-                VStack(spacing: 3) {
-                    Text(layout.clockwise ? "↻ 顺时针" : "↺ 逆时针")
-                        .font(.caption.weight(.semibold))
-                    Text("起点：\(layout.startCorner.displayName)  ·  偏移 \(layout.normalizedStartOffset)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 5) {
+                    if let start = positions.first, !physIndices.isEmpty, !isCornerWizard {
+                        Label("起点在\(start.screenDescription)", systemImage: "location.fill")
+                            .font(.headline)
+                    }
                     Text(statusHint)
-                        .font(.caption2)
+                        .font(.callout)
                         .foregroundStyle(isLocating ? .orange : .secondary)
                 }
                 .position(x: x0 + rectW / 2, y: y0 + rectH / 2)
 
                 // 逐颗可点击灯珠
-                ForEach(Array(positions.enumerated()), id: \.offset) { orderIdx, pos in
+                ForEach(Array(positions.enumerated()), id: \.element.baseIndex) { orderIdx, pos in
                     let pt = CGPoint(
                         x: x0 + CGFloat(pos.x) * rectW,
                         y: y0 + CGFloat(pos.y) * rectH
                     )
-                    let isStart = orderIdx == 0
+                    let isStart = orderIdx == 0 && !physIndices.isEmpty && !isCornerWizard
                     let physIdx = orderIdx < physIndices.count ? physIndices[orderIdx] : nil
                     let isCursor = isCornerWizard && physIdx == cursorIndex
                     let isUnmapped = physIdx == nil
                     let isBoundary = pos.edgeCount >= 2 && (pos.indexInEdge == 0 || pos.indexInEdge == pos.edgeCount - 1)
                     let size: CGFloat = isCursor ? 14 : (isStart ? 13 : (isBoundary ? 8.5 : dotSize))
 
+                    let horizontal = pos.edge == .top || pos.edge == .bottom
+                    let slot = (horizontal ? rectW : rectH) / CGFloat(max(1, pos.edgeCount))
                     Button {
                         onSelectStartBaseIndex(pos.baseIndex)
                     } label: {
@@ -1377,13 +1405,17 @@ struct LEDLayoutPreview: View {
                                     )
                             )
                             .shadow(color: isCursor ? Color.white.opacity(0.9) : (isStart ? edgeColor(pos.edge).opacity(0.75) : .clear), radius: 4)
-                            .contentShape(Circle().inset(by: -5))
+                            .frame(width: horizontal ? min(22, slot) : 18, height: horizontal ? 18 : min(22, slot))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(physIdx.map { "物理灯珠 \($0)，设为起点" } ?? "未映射灯珠")
+                    .allowsHitTesting(!isCornerWizard && !physIndices.isEmpty)
+                    .accessibilityHidden(isCornerWizard || physIndices.isEmpty)
+                    .accessibilityLabel("\(pos.screenDescription)，设为起点")
                     .accessibilityAddTraits(isStart ? .isSelected : [])
-                        .help(physIdx.map { "物理 #\($0)（点击设为起点）" } ?? "未映射（黑名单或超出硬件总数）")
-                        .position(pt)
+                    .help(isCornerWizard ? "请使用四角向导定位" : "将起点移到\(pos.screenDescription)")
+                    .position(pt)
+                    .zIndex(isStart || isCursor ? 1 : 0)
                 }
             }
         }
@@ -1393,10 +1425,10 @@ struct LEDLayoutPreview: View {
         if isCornerWizard {
             return "四角向导：灯带上白灯位于物理 #\(cursorIndex)"
         }
-        if isLocating {
-            return "四边分色定位中（上红 / 右绿 / 下蓝 / 左黄，#0 闪白）"
-        }
-        return "点击边框上的任意圆点切换 #0 起点"
+        if positions.isEmpty { return "还没有灯珠" }
+        if physIndices.isEmpty { return "没有可用灯珠，请检查屏蔽范围" }
+        if isLocating { return "找到闪白的灯珠，点按图中对应的圆点" }
+        return "点按边框上的圆点，对齐灯带的第一颗有效灯珠"
     }
 
     private func edgeColor(_ edge: WLEDDDPProtocol.Edge) -> Color {

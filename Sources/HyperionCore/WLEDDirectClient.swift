@@ -986,7 +986,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
 
     /// 四边分色定位图样（上红 / 右绿 / 下蓝 / 左黄），与 `sampleEdgeLEDsBGRA` 和 `blacklist` 完全一致。
     /// - 每条边首尾转角灯珠为全亮纯色，中间灯珠约 60% 亮度，每第 5 颗略微提亮混白作刻度。
-    /// - `pulseOn == true` 时物理 `#0` 起点灯珠闪纯白。
+    /// - `pulseOn == true` 时第一颗未屏蔽的灯珠闪纯白。
     /// - 黑名单区间及末尾补齐灯珠保持熄灭。
     public static func buildEdgeLocatorPattern(layout: WLEDLayoutConfig, pulseOn: Bool) -> [UInt8] {
         let outputCount = max(1, layout.outputLEDCount)
