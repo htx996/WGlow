@@ -293,6 +293,8 @@ public final class AppController: ObservableObject {
     @Published public var manualWLEDHost: String = "" {
         didSet {
             if manualWLEDHost != oldValue {
+                probeTask?.cancel()
+                isProbingManualWLED = false
                 manualWLEDProbeResult = nil
                 manualWLEDError = nil
             }
@@ -302,6 +304,8 @@ public final class AppController: ObservableObject {
     @Published public var manualWLEDHTTPPort: UInt16 = 80 {
         didSet {
             if manualWLEDHTTPPort != oldValue {
+                probeTask?.cancel()
+                isProbingManualWLED = false
                 manualWLEDProbeResult = nil
                 manualWLEDError = nil
             }
@@ -338,6 +342,8 @@ public final class AppController: ObservableObject {
     private var lastSentLocatorLayout: WLEDLayoutConfig?
     private let locatorSender = PersistentLocatorSender()
     private var discoveryTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
+    private var scanID = UUID()
     private var configSaveWorkItem: DispatchWorkItem?
     private var lastPushedWLEDParams: [UUID: PushedWLEDParams] = [:]
     // 原设备地址与状态随接管记录保存，删除/改 IP 后仍能释放旧设备。
@@ -576,7 +582,7 @@ public final class AppController: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             guard self.lifecycleGeneration == generation else { return }
-            if self.config.autoStartCaptureOnLaunch {
+            if self.config.autoStartCaptureOnLaunch && !self.config.needsSetup {
                 await self.startCapture()
                 if self.displays.isEmpty && !self.captureRequested { await self.refreshDisplays() }
             } else {
@@ -631,6 +637,12 @@ public final class AppController: ObservableObject {
     }
 
     // MARK: - Instance CRUD
+
+    public func finishSetup() {
+        guard !config.instances.isEmpty, config.setupPending == true else { return }
+        config.setupPending = nil
+        flushConfigSave()
+    }
 
     public func addInstance(kind: OutputBackendKind = .wled) {
         let count = config.instances.count + 1
@@ -721,6 +733,7 @@ public final class AppController: ObservableObject {
     // MARK: - Add WLED Instance (LAN Discovery & Manual IP)
 
     public func presentAddWLEDSheet(autoScan: Bool = true) {
+        discoveredWLEDDevices.removeAll()
         manualWLEDHost = ""
         manualWLEDDDPPort = 4048
         manualWLEDHTTPPort = 80
@@ -736,6 +749,10 @@ public final class AppController: ObservableObject {
     public func dismissAddWLEDSheet() {
         discoveryTask?.cancel()
         discoveryTask = nil
+        scanID = UUID()
+        probeTask?.cancel()
+        probeTask = nil
+        isProbingManualWLED = false
         isScanningWLED = false
         isPresentingAddWLEDSheet = false
     }
@@ -744,10 +761,12 @@ public final class AppController: ObservableObject {
         discoveryTask?.cancel()
         discoveredWLEDDevices.removeAll()
         isScanningWLED = true
+        let token = UUID()
+        scanID = token
         discoveryTask = Task { [weak self] in
             await WLEDDiscoveryService.discover { [weak self] device in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.scanID == token else { return }
                     if let idx = self.discoveredWLEDDevices.firstIndex(where: { $0.host == device.host }) {
                         self.discoveredWLEDDevices[idx] = device
                     } else {
@@ -757,13 +776,13 @@ public final class AppController: ObservableObject {
                 }
             }
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, self.scanID == token, !Task.isCancelled else { return }
                 self.isScanningWLED = false
             }
         }
     }
 
-    public func probeManualWLED() {
+    public func probeManualWLED(addOnSuccess: Bool = false) {
         let host = manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else {
             manualWLEDProbeResult = nil
@@ -773,14 +792,21 @@ public final class AppController: ObservableObject {
         manualWLEDError = nil
         manualWLEDProbeResult = nil
         isProbingManualWLED = true
+        guard WLEDServerConfig.isValidHost(host) else {
+            isProbingManualWLED = false
+            manualWLEDError = "请填写 IP 地址或域名，端口请单独填写。"
+            return
+        }
         let port = manualWLEDHTTPPort
-        Task { [weak self] in
+        probeTask?.cancel()
+        probeTask = Task { [weak self] in
             let info = await WLEDDiscoveryService.probeHost(host: host, httpPort: port, timeout: 3.0)
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.isProbingManualWLED = false
             if let info {
                 self.manualWLEDProbeResult = info
                 self.manualWLEDError = nil
+                if addOnSuccess { self.addManualWLEDInstance() }
             } else {
                 self.manualWLEDError = "无法连接到 \(host):\(port)，请检查 IP、端口或是否在同一局域网。"
             }
@@ -799,6 +825,10 @@ public final class AppController: ObservableObject {
 
     public func addWLEDInstance(from device: WLEDDiscoveredDevice) {
         let trimmedHost = device.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard WLEDServerConfig.isValidHost(trimmedHost) else {
+            manualWLEDError = "请填写有效的 IP 地址或域名，端口请单独填写。"
+            return
+        }
         if let existing = existingWLEDInstance(host: trimmedHost, ddpPort: device.ddpPort) {
             manualWLEDError = "该 WLED 设备（\(trimmedHost):\(device.ddpPort)）已存在于「\(existing.name)」中，不能重复添加。"
             return
@@ -830,15 +860,20 @@ public final class AppController: ObservableObject {
                 layout: layout
             )
         )
-        config.instances.append(inst)
-        config.selectedInstanceID = inst.id
+        var next = config
+        next.instances.append(inst)
+        next.selectedInstanceID = inst.id
+        do { try next.validate() } catch {
+            manualWLEDError = error.wglowMessage
+            return
+        }
+        config = next
+        flushConfigSave()
         dismissAddWLEDSheet()
         Task { [weak self] in
             guard let self else { return }
-            if self.isCapturing {
+            if self.isCapturing && self.captureRequested {
                 await self.restartCapture()
-            } else {
-                await self.startCapture()
             }
             await self.refreshDeviceInfo(for: inst.id)
         }
@@ -861,6 +896,10 @@ public final class AppController: ObservableObject {
                 mac: probed.mac
             )
             addWLEDInstance(from: device)
+            return
+        }
+        if config.instances.isEmpty {
+            probeManualWLED(addOnSuccess: true)
             return
         }
         let count = config.instances.count + 1
@@ -897,7 +936,8 @@ public final class AppController: ObservableObject {
         }
         do {
             let data = try Data(contentsOf: url)
-            let imported = try AppConfig.importJSONData(data)
+            var imported = try AppConfig.importJSONData(data)
+            if config.needsSetup { imported.setupPending = true }
             stopStartLEDLocator()
             config = imported
             configBackupIsError = false
@@ -1403,6 +1443,7 @@ public final class AppController: ObservableObject {
         startedCount = streamGroups.count
         activeStreamCount = startedCount
         isCapturing = startedCount > 0
+        if isCapturing { finishSetup() }
         updateStatsTimerState()
         retryIDs.formUnion(Set(failedIDs).subtracting(foreignSources))
         if !missing.isEmpty { waitForDisplays(missing, generation: generation) }

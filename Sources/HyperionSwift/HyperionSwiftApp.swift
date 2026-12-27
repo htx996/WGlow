@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         } else {
             setupAdaptiveAppIcon()
         }
+        setupApplicationMenu()
         setupStatusItem()
         setupPopover()
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
@@ -47,7 +48,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         setupClickOutsideToEndEditing()
         observeCaptureStateForIcon()
         controller.handleAppLaunched()
-        // 启动时仅驻留菜单栏，不弹出任何主窗口或空白设置窗口
+        if controller.config.needsSetup { openSettingsWindow() }
+    }
+
+    // Accessory apps have no storyboard-provided Edit menu. Route standard
+    // shortcuts to the current field editor, including inside sheets.
+    private func setupApplicationMenu() {
+        let menu = NSMenu()
+        let application = NSMenu(title: "WGlow")
+        application.addItem(withTitle: "设置…", action: #selector(openAppAction), keyEquivalent: ",").target = self
+        application.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        application.addItem(withTitle: "退出 WGlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let applicationItem = NSMenuItem()
+        applicationItem.submenu = application
+        menu.addItem(applicationItem)
+
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        menu.addItem(editItem)
+        NSApp.mainMenu = menu
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard controller.config.needsSetup else { return }
+        Task { await controller.refreshDisplays() }
     }
 
     /// 点击设置窗口内任意非输入框空白区域时，自动取消当前输入框焦点（蓝色选框）

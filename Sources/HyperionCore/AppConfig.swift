@@ -426,7 +426,7 @@ public struct WLEDServerConfig: Codable, Equatable, Sendable {
     public var delayMs: Int?
 
     public init(
-        host: String = "192.168.2.31",
+        host: String = "wled.local",
         ddpPort: UInt16 = 4048,
         httpPort: UInt16 = 80,
         layout: WLEDLayoutConfig = WLEDLayoutConfig()
@@ -435,6 +435,17 @@ public struct WLEDServerConfig: Codable, Equatable, Sendable {
         self.ddpPort = ddpPort
         self.httpPort = httpPort
         self.layout = layout
+    }
+
+    public static func isValidHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253,
+              host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !host.contains(where: { "/@?#".contains($0) }) else { return false }
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = host
+        components.port = 80
+        return components.url?.host != nil && (!host.contains(":") || (host.hasPrefix("[") && host.hasSuffix("]")))
     }
 
     public var baseHTTPURL: URL? {
@@ -456,7 +467,7 @@ public struct LEDInstanceConfig: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         id: UUID = UUID(),
-        name: String = "First LED Hardware instance",
+        name: String = "WLED 灯带",
         isEnabled: Bool = true,
         backendKind: OutputBackendKind = .wled,
         wled: WLEDServerConfig = WLEDServerConfig(),
@@ -493,6 +504,16 @@ public enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable, Senda
 
 public struct AppConfig: Codable, Equatable, Sendable {
     public var autoStartCaptureOnLaunch: Bool
+    // Absent on existing profiles. A pending first setup must survive the
+    // system-requested restart after granting screen recording permission.
+    var setupPending: Bool?
+    public var needsSetup: Bool { instances.isEmpty || setupPending == true }
+
+    static var unconfigured: AppConfig {
+        var profile = AppConfig(autoStartCaptureOnLaunch: false, instances: [])
+        profile.setupPending = true
+        return profile
+    }
     public var powerPolicy: CapturePowerPolicy
     public var menuBarIconStyle: MenuBarIconStyle
     public var instances: [LEDInstanceConfig]
@@ -508,12 +529,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoStartCaptureOnLaunch = autoStartCaptureOnLaunch
         self.powerPolicy = powerPolicy
         self.menuBarIconStyle = menuBarIconStyle
-        self.instances = instances.isEmpty ? [LEDInstanceConfig()] : instances
+        self.instances = instances
         self.selectedInstanceID = selectedInstanceID ?? self.instances.first?.id
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.setupPending = try c.decodeIfPresent(Bool.self, forKey: .setupPending)
         self.autoStartCaptureOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartCaptureOnLaunch) ?? true
         self.powerPolicy = try c.decodeIfPresent(CapturePowerPolicy.self, forKey: .powerPolicy) ?? CapturePowerPolicy()
         self.menuBarIconStyle = try c.decodeIfPresent(MenuBarIconStyle.self, forKey: .menuBarIconStyle) ?? .monochrome
@@ -523,7 +545,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autoStartCaptureOnLaunch, powerPolicy, menuBarIconStyle, instances, selectedInstanceID
+        case setupPending, autoStartCaptureOnLaunch, powerPolicy, menuBarIconStyle, instances, selectedInstanceID
     }
 
     private static let storageKey = "com.hyperionswift.config.v3"
@@ -533,12 +555,16 @@ public struct AppConfig: Codable, Equatable, Sendable {
     }
 
     public static func load() -> AppConfig {
-        let saved = UserDefaults.standard.data(forKey: storageKey)
-        guard let data = (saved == Data() ? try? Data(contentsOf: largeProfile) : saved) else { return AppConfig(autoStartCaptureOnLaunch: false) }
+        load(from: .standard)
+    }
+
+    static func load(from defaults: UserDefaults) -> AppConfig {
+        let saved = defaults.data(forKey: storageKey)
+        guard let data = (saved == Data() ? try? Data(contentsOf: largeProfile) : saved) else { return .unconfigured }
         guard let decoded = try? JSONDecoder().decode(AppConfig.self, from: data),
               (try? decoded.validate()) != nil else {
             // 不允许异常的持久化配置自动接管默认 IP。
-            return AppConfig(autoStartCaptureOnLaunch: false)
+            return .unconfigured
         }
         var normalized = decoded
         var ids = Set<UUID>()
@@ -549,7 +575,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         return normalized
     }
 
-    public func save() {
+    public func save() { save(to: .standard) }
+
+    func save(to defaults: UserDefaults) {
         if (try? validate()) != nil, let data = try? JSONEncoder().encode(self) {
             if data.count >= 1_000_000 {
                 // Keep large 3D LUTs out of the preferences daemon. Publish
@@ -558,10 +586,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
                     try FileManager.default.createDirectory(at: Self.largeProfile.deletingLastPathComponent(),
                         withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                     try data.write(to: Self.largeProfile, options: .atomic)
-                    UserDefaults.standard.set(Data(), forKey: Self.storageKey)
+                    defaults.set(Data(), forKey: Self.storageKey)
                 } catch { NSLog("WGlow: could not persist large color profile") }
             } else {
-                UserDefaults.standard.set(data, forKey: Self.storageKey)
+                defaults.set(data, forKey: Self.storageKey)
             }
         }
     }

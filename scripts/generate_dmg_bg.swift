@@ -6,7 +6,7 @@ import Foundation
 // - No outer rounded frames around icons (clean Apple-native aesthetic)
 // - Soft pearl-silver atmospheric background so both dark WGlow icon & Finder black labels pop clearly
 let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Resources/dmg_background.png"
-let version = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "0.1.10"
+let version = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "0.1.11"
 let W = 1320
 let H = 800
 let colorSpace = CGColorSpaceCreateDeviceRGB()

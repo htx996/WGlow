@@ -10,12 +10,26 @@ struct MenuBarView: View {
     var onSizeChange: () -> Void = {}
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            panel(scrollDevices: false)
-            panel(scrollDevices: true)
-            // Very short screens still need access to every action.
-            ScrollView { panel(scrollDevices: false) }
+        Group {
+            if controller.config.instances.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("欢迎使用 WGlow").font(.headline)
+                    Text("先连接灯带，或导入已有的配置。").foregroundStyle(.secondary)
+                    HStack {
+                        Button("退出", action: onQuit)
+                        Spacer()
+                        Button("开始设置…", action: onOpenApp).buttonStyle(.borderedProminent)
+                    }
+                }
+            } else {
+                ViewThatFits(in: .vertical) {
+                    panel(scrollDevices: false)
+                    panel(scrollDevices: true)
+                    ScrollView { panel(scrollDevices: false) }
+                }
+            }
         }
+        .onChange(of: controller.config.instances.isEmpty) { _, _ in onSizeChange() }
         .padding(14)
         .frame(maxWidth: .infinity)
     }

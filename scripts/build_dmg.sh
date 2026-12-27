@@ -5,6 +5,9 @@ APP_NAME="WGlow"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
+if [[ "${WGLOW_STAGING:-}" == "distribution" ]]; then
+    DIST_DIR="$DIST_DIR/release-staging"
+fi
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 ICON_FILE="$ROOT_DIR/Resources/AppIcon_Light.icns"
 MOUNT_DIR="/Volumes/$APP_NAME"

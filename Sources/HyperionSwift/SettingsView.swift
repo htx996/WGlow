@@ -66,9 +66,7 @@ struct SettingsView: View {
                     }
                 }
             } else {
-                Text("请先创建一个输出实例")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                welcomeForm
             }
         }
         .sheet(isPresented: $controller.isPresentingAddWLEDSheet, onDismiss: {
@@ -83,6 +81,95 @@ struct SettingsView: View {
             )
         ) {
             RenameInstanceSheet(controller: controller)
+        }
+    }
+
+    private var permissionRow: some View {
+        HStack {
+            Label(controller.hasPermission ? "已允许屏幕录制" : "允许屏幕录制",
+                  systemImage: controller.hasPermission ? "checkmark.circle.fill" : "display")
+            Spacer()
+            if !controller.hasPermission {
+                Button("去授权…") {
+                    controller.flushConfigSave()
+                    controller.requestPermissionAndOpenSettings()
+                }
+                Button("重新检查") { Task { await controller.refreshDisplays() } }
+            }
+        }
+    }
+
+    private var welcomeForm: some View {
+        Form {
+            Section {
+                HStack(spacing: 16) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable().frame(width: 64, height: 64)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("欢迎使用 WGlow").font(.title2.bold())
+                        Text("让灯带跟随屏幕变色。关闭窗口后，可从菜单栏的 W 图标继续设置。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            Section("1  ·  连接灯带") {
+                Text("将 Mac 和 WLED 连接到同一局域网。请允许访问本地网络，添加后点击「开始同步」。")
+                HStack {
+                    Button("扫描 WLED…") { controller.presentAddWLEDSheet() }
+                        .buttonStyle(.borderedProminent)
+                    Button("输入 IP 或域名…") { controller.presentAddWLEDSheet(autoScan: false) }
+                    Spacer()
+                    Button("使用 Hyperion.ng…") { controller.addInstance(kind: .hyperion) }
+                }
+            }
+            Section("2  ·  授权与同步") {
+                permissionRow
+                Text("直连 WLED 时在本机取色。使用 Hyperion.ng 时会向所选服务器发送缩小的屏幕画面。授权后如系统要求，请重新打开 WGlow。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Section {
+                LabeledContent("已有 WGlow 配置？") {
+                    Button("导入配置…") { presentImportConfigPanel() }
+                }
+                if controller.configBackupIsError, let message = controller.configBackupMessage {
+                    Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func firstSyncSection(_ inst: LEDInstanceConfig) -> some View {
+        Section("完成首次设置") {
+            permissionRow
+            if inst.backendKind == .wled {
+                Text("请在「灯珠布局」核对四边数量和起点。同步默认跟随主显示器，可在「采集与黑边」中调整。")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("请先核对下方 Hyperion.ng 的主机地址和端口，再开始同步。")
+                    .foregroundStyle(.secondary)
+            }
+            let state = controller.state(for: inst.id)
+            if let message = controller.displayWaitMessage ?? controller.globalError ?? state.lastError {
+                Label(message, systemImage: "exclamationmark.circle").font(.callout)
+            } else if inst.backendKind == .wled ? state.wledInfo != nil : state.hyperionInfo != nil {
+                Label("已读取设备信息", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("关闭引导") { controller.finishSetup() }
+                    .disabled(controller.captureRequested)
+                Spacer()
+                Button("测试连接") {
+                    Task { await controller.refreshDeviceInfo(for: inst.id) }
+                }
+                Button(controller.captureRequested ? "停止" : "开始同步") {
+                    controller.toggleCapture()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!controller.hasPermission && !controller.captureRequested)
+            }
         }
     }
 
@@ -108,6 +195,7 @@ struct SettingsView: View {
         let canDelete = controller.config.instances.count > 1
 
         return Form {
+            if controller.config.needsSetup { firstSyncSection(selectedInst) }
             Section("输出实例（共 \(controller.config.instances.count) 个）") {
                 ForEach(controller.config.instances) { inst in
                     let isSelected = inst.id == selectedID
@@ -1460,7 +1548,7 @@ struct AddWLEDInstanceSheet: View {
                     .font(.subheadline.weight(.medium))
 
                 HStack(spacing: 10) {
-                    TextField("例如 192.168.2.31 或 wled.local", text: $controller.manualWLEDHost)
+                    TextField("例如 192.168.1.50 或 wled.local", text: $controller.manualWLEDHost)
                         .textFieldStyle(.roundedBorder)
                     Button("测试连接") {
                         controller.probeManualWLED()
@@ -1515,14 +1603,14 @@ struct AddWLEDInstanceSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                } else if let info = controller.manualWLEDProbeResult {
-                    Text("已连接：\(info.name)（\(info.ledCount) 颗灯珠 · v\(info.version)）")
-                        .font(.caption)
-                        .foregroundStyle(.green)
                 } else if let err = controller.manualWLEDError {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.red)
+                } else if let info = controller.manualWLEDProbeResult {
+                    Text("已连接：\(info.name)（\(info.ledCount) 颗灯珠 · v\(info.version)）")
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
             }
 
@@ -1532,12 +1620,12 @@ struct AddWLEDInstanceSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("通过 IP 添加") {
+                Button(controller.config.instances.isEmpty && controller.manualWLEDProbeResult == nil ? "测试并添加" : "添加设备") {
                     controller.addManualWLEDInstance()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(
-                    controller.manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    controller.isProbingManualWLED || controller.manualWLEDHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || controller.existingWLEDInstance(host: controller.manualWLEDHost, ddpPort: controller.manualWLEDDDPPort) != nil
                 )
             }
