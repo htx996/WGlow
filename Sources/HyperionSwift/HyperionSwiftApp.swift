@@ -206,6 +206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func popoverDidShow(_ notification: Notification) {
+        // AppKit may reset key status when the opening animation completes.
+        focusMenuPopover()
         menuActivity.setVisible(menuBarHosting?.view.window?.occlusionState.contains(.visible) == true)
     }
 
@@ -348,6 +350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         resizePopover(forOpening: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        focusMenuPopover()
+    }
+
+    private func focusMenuPopover() {
+        // Keep focus local to the status-item panel without raising the settings window.
+        guard popover.isShown, let window = menuBarHosting?.view.window,
+              window.isVisible, window.canBecomeKey, !window.isKeyWindow else { return }
+        window.makeKey()
     }
 
     private func resizePopover(forOpening: Bool = false) {
