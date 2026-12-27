@@ -166,7 +166,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let root = MenuBarView(
             controller: controller,
             onOpenApp: { [weak self] in
-                self?.closePopover()
                 self?.openSettingsWindow()
             },
             onQuit: { [weak self] in
@@ -186,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func popoverDidClose(_ notification: Notification) {
-        updateUIVisibility()
+        controller.isMenuVisible = false
     }
 
     private func observeCaptureStateForIcon() {
@@ -251,15 +250,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func updateUIVisibility() {
-        let popOpen = popover.isShown
-        let winOpen = settingsWindow?.isVisible ?? false
-        controller.isUIVisible = popOpen || winOpen
+        controller.isMenuVisible = popover.isShown
+        controller.isSettingsVisible = settingsWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
     }
 
     func windowWillClose(_ notification: Notification) {
-        Task { @MainActor [weak self] in
-            self?.updateUIVisibility()
-        }
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        // At willClose AppKit can still report isVisible, including on the
+        // next main-actor turn. Only the popover can still need live metrics.
+        controller.isSettingsVisible = false
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateUIVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateUIVisibility()
     }
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
@@ -267,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         controller.refreshCapturePermission()
         resizePopover(forOpening: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        updateUIVisibility()
+        controller.isMenuVisible = popover.isShown
     }
 
     private func resizePopover(forOpening: Bool = false) {
@@ -334,7 +341,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func openSettingsWindow() {
+        if popover.isShown { closePopover() }
         if let win = settingsWindow {
+            if win.isMiniaturized { win.deminiaturize(nil) }
             fitSettingsWindow()
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

@@ -321,11 +321,11 @@ public final class AppController: ObservableObject {
     /// 重命名实例弹窗状态
     @Published public var renamingInstanceID: UUID?
     @Published public var renameDraft: String = ""
-    /// Background capture still checks device ownership. Only publish metrics
-    /// to SwiftUI while a window is visible.
-    public var isUIVisible = false {
+    /// A standalone menu needs border changes but no latency chart updates.
+    public var isMenuVisible = false
+    public var isSettingsVisible = false {
         didSet {
-            if isUIVisible && !oldValue && captureFPS != latestCaptureFPS {
+            if isSettingsVisible && !oldValue && captureFPS != latestCaptureFPS {
                 captureFPS = latestCaptureFPS
             }
         }
@@ -1909,7 +1909,7 @@ public final class AppController: ObservableObject {
 
     private func tickStatsTimer() {
         checkWLEDOwnership()
-        guard isUIVisible else {
+        guard isSettingsVisible || isMenuVisible else {
             latestCaptureFPS = statsLock.withLock {
                 let count = capturedCountWindow
                 capturedCountWindow = 0
@@ -1931,6 +1931,14 @@ public final class AppController: ObservableObject {
         }
 
         latestCaptureFPS = Double(snap.0)
+        guard isSettingsVisible else {
+            var updates = runtimeStates
+            for (id, border) in snap.4 where updates[id]?.detectedBorder != border {
+                updates[id]?.detectedBorder = border
+            }
+            if updates != runtimeStates { runtimeStates = updates }
+            return
+        }
         if captureFPS != latestCaptureFPS { captureFPS = latestCaptureFPS }
         var updates = runtimeStates
         for inst in config.instances {
