@@ -40,3 +40,15 @@ swiftc -O -whole-module-optimization -parse-as-library -target arm64-apple-macos
 /tmp/WGlowMeasure --dual
 /tmp/WGlowMeasure --dual --delay
 ```
+
+## 0.1.13 设置窗口空闲复测
+
+同一台 Apple Silicon Mac 上从 DMG 安装各版 Release 构建，保留相同配置。打开五个设置页，读取一台 120 颗灯珠的 WLED，清空搜索框，停在「设备与特效」底部。屏幕录制未授权，未进行屏幕同步或切换实体灯效。
+
+| 版本 | 特效列表 | 空闲 CPU 均值 | 活动监视器内存快照 |
+|---|---|---:|---:|
+| 0.1.11 | 仅前 40 项 | 3.4% | 106.4 MB |
+| 0.1.12 | 202 项连续滚动 | 0.0% | 134.5 MB |
+| 0.1.13 | 202 项，每页最多 24 项 | 0.0% | 89.9 MB |
+
+CPU 使用 `top -l 8 -s 1 -pid "$(pgrep -x WGlow)" -stats pid,command,cpu,mem,threads,idlew`，丢弃首个样本后取 7 次读数均值。0.1.13 关闭设置后同样采样，CPU 显示 0.0%，内存约 91M。0.0% 表示在该精度下未观察到明显消耗。内存是主进程的短时快照，受窗口、缓存和操作顺序影响。这组数据不衡量采集、实时输出、长时间运行或端到端延迟。

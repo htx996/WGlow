@@ -582,7 +582,7 @@ struct SettingsView: View {
                 sliderRow("垂直深度(左右)", value: $controller.config.instances[index].wled.layout.vDepthRatio, range: 0.02...0.30, format: "%.2f")
             }
 
-            Section("硬件灯珠数与黑名单（对应 hyperion.ng ledBlacklist）") {
+            Section("硬件灯珠数与屏蔽范围") {
                 HStack(spacing: 12) {
                     labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount)
                     labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart)
@@ -600,7 +600,7 @@ struct SettingsView: View {
                         .controlSize(.mini)
                     }
                 }
-                Text("当前从原 hyperion.ng 复制的配置为：映射 96 颗 + 末尾黑名单 24 颗（96..119 保持熄灭）= 硬件 120 颗。")
+                Text(layout.mappingSummary)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -901,7 +901,13 @@ struct SettingsView: View {
             Text("自动跟随主显示器").tag("main")
             if selection == "missing" {
                 let fallback = capture.displayUUID == nil && controller.displays.count == 1
-                Text(fallback ? "旧编号（单屏时跟随主屏）" : "已选显示器未连接").tag("missing")
+                if !controller.hasPermission {
+                    Text("等待屏幕录制授权").tag("missing")
+                } else if controller.displays.isEmpty {
+                    Text("等待系统提供显示器列表").tag("missing")
+                } else {
+                    Text(fallback ? "旧编号（单屏时跟随主屏）" : "已选显示器未连接").tag("missing")
+                }
             }
             ForEach(controller.displays) { d in
                 Text(d.displayName).tag(String(d.id))
@@ -989,7 +995,7 @@ struct SettingsView: View {
                     labeledNumberField("左裁剪(px)", value: $controller.config.instances[index].capture.crop.left, minValue: 0, maxValue: 2000, fieldWidth: 56)
                     labeledNumberField("右裁剪(px)", value: $controller.config.instances[index].capture.crop.right, minValue: 0, maxValue: 2000, fieldWidth: 56)
                 }
-                Text("手动裁剪直接通过 SCStreamConfiguration.sourceRect 由 GPU 硬件完成。")
+                Text("手动裁剪会先移除指定边缘，再对剩余画面取色。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1003,7 +1009,7 @@ struct SettingsView: View {
                         controller.requestPermissionAndOpenSettings()
                     }
                 }
-                Toggle("开机自启（打包为 .app 后生效）", isOn: Binding(
+                Toggle("登录时自动打开 WGlow", isOn: Binding(
                     get: { controller.launchAtLogin },
                     set: { controller.applyLaunchAtLogin($0) }
                 ))
@@ -1013,7 +1019,7 @@ struct SettingsView: View {
             HStack {
                 Spacer()
                 if controller.isCapturing {
-                    Button("重启采集应用新参数") {
+                    Button("应用设置并重启采集") {
                         Task { await controller.restartCapture() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -1073,7 +1079,7 @@ struct SettingsView: View {
             Text("多台 WLED 自动共用输出时钟。为较快的灯带增加延迟以对齐较慢的设备。修改分段、通道或延迟后重启采集。")
                 .font(.caption).foregroundStyle(.secondary)
             if controller.isCapturing {
-                Button("重启采集应用新参数") { Task { await controller.restartCapture() } }
+                Button("应用设置并重启采集") { Task { await controller.restartCapture() } }
             }
         }
     }
@@ -1086,7 +1092,7 @@ struct SettingsView: View {
             Section {
                 HStack {
                     if inst.backendKind == .wled, let info = st.wledInfo {
-                        Text("\(info.name) · v\(info.version) · \(info.ledCount) LEDs")
+                        Text("\(info.name) · v\(info.version) · \(info.ledCount) 颗灯珠")
                             .font(.caption)
                     } else if inst.backendKind == .hyperion, let info = st.hyperionInfo {
                         Text("Hyperion \(info.version ?? "-") · \(info.hostname ?? "-")")
@@ -1151,18 +1157,10 @@ struct SettingsView: View {
                     }
 
                     if !info.effects.isEmpty {
-                        Section("WLED 内置特效（共 \(info.effects.count) 个，切换时暂停 DDP 推流）") {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], spacing: 6) {
-                                ForEach(info.effects.prefix(40)) { eff in
-                                    Button(eff.name) {
-                                        Task { await controller.triggerWLEDEffect(id: inst.id, effectID: eff.id) }
-                                    }
-                                    .controlSize(.small)
-                                    .buttonStyle(.bordered)
-                                    .tint(info.currentEffectID == eff.id && st.isPausedForOverride ? .accentColor : .secondary)
-                                }
-                            }
+                        WLEDEffectSection(info: info, manual: st.isPausedForOverride) { effectID in
+                            Task { await controller.triggerWLEDEffect(id: inst.id, effectID: effectID) }
                         }
+                        .id(inst.id)
                     }
                 }
             } else if let info = st.hyperionInfo {
@@ -1202,6 +1200,11 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: inst.id) {
+            guard inst.backendKind == .wled, st.wledInfo == nil, !controller.captureRequested,
+                  WLEDServerConfig.isValidHost(inst.wled.host) else { return }
+            await controller.refreshDeviceInfo(for: inst.id)
+        }
     }
 
     private func labeledPortField(_ title: String, value: Binding<UInt16>) -> some View {
@@ -1663,5 +1666,76 @@ struct RenameInstanceSheet: View {
         }
         .padding(18)
         .frame(width: 340)
+    }
+}
+
+private struct WLEDEffectSection: View {
+    let info: WLEDDeviceInfo
+    let manual: Bool
+    let select: (Int) -> Void
+    private final class Filter: ObservableObject {
+        @Published var query = "" {
+            didSet { if page != 0 { page = 0 } }
+        }
+        @Published var page = 0
+    }
+    @StateObject private var filter = Filter()
+    private let pageSize = 24
+
+    var body: some View {
+        let results = info.effects.matchingEffects(filter.query)
+        let pageCount = (results.count + pageSize - 1) / pageSize
+        let page = min(filter.page, max(0, pageCount - 1))
+        let items = results.dropFirst(page * pageSize).prefix(pageSize)
+        Section("WLED 内置特效（共 \(info.effects.count) 个，切换时暂停屏幕同步）") {
+            HStack {
+                TextField("按名称或编号搜索特效", text: $filter.query)
+                    .textFieldStyle(.roundedBorder)
+                if !filter.query.isEmpty {
+                    Text("\(results.count) 个结果").foregroundStyle(.secondary)
+                    Button("清除") { filter.query = "" }
+                }
+            }
+            if pageCount > 1 {
+                HStack {
+                    Button("上一页", systemImage: "chevron.left") { filter.page = page - 1 }
+                        .disabled(page == 0)
+                    Spacer()
+                    Picker("特效页码", selection: Binding(get: { page }, set: { filter.page = $0 })) {
+                        ForEach(0..<pageCount, id: \.self) { index in
+                            Text("第 \(index + 1) 页，共 \(pageCount) 页").tag(index)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    Spacer()
+                    Button("下一页", systemImage: "chevron.right") { filter.page = page + 1 }
+                        .disabled(page + 1 >= pageCount)
+                }
+            }
+            if results.isEmpty {
+                Text("没有匹配的特效，请尝试其他名称或编号。").foregroundStyle(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 184), spacing: 6)], spacing: 6) {
+                    ForEach(items) { effect in
+                        let selected = manual && info.currentEffectID == effect.id
+                        Button {
+                            select(effect.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("#\(effect.id)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(effect.name).lineLimit(2).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .help("#\(effect.id) \(effect.name)")
+                    }
+                }
+            }
+        }
     }
 }

@@ -321,14 +321,17 @@ public final class AppController: ObservableObject {
     /// 重命名实例弹窗状态
     @Published public var renamingInstanceID: UUID?
     @Published public var renameDraft: String = ""
-    /// 控制 statsTimer 是否按需运行与推送 @Published 刷新（空闲且无可见窗口时完全停表，零后台唤醒）
-    public var isUIVisible: Bool = false {
+    /// Background capture still checks device ownership. Only publish metrics
+    /// to SwiftUI while a window is visible.
+    public var isUIVisible = false {
         didSet {
-            if isUIVisible != oldValue {
-                updateStatsTimerState()
+            if isUIVisible && !oldValue && captureFPS != latestCaptureFPS {
+                captureFPS = latestCaptureFPS
             }
         }
     }
+    /// The native context menu can open without a visible SwiftUI view.
+    public private(set) var latestCaptureFPS: Double = 0
     /// 当缺少屏幕录制权限时回调 UI 层弹出引导窗口
     public var onPermissionRequired: (() -> Void)?
 
@@ -1095,7 +1098,7 @@ public final class AppController: ObservableObject {
             return
         }
 
-        hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
+        refreshCapturePermission()
         guard hasPermission else {
             globalError = ScreenCaptureError.permissionDenied.localizedDescription
             onPermissionRequired?()
@@ -1622,6 +1625,7 @@ public final class AppController: ObservableObject {
         lastPushedWLEDParams.removeAll()
         isCapturing = false
         activeStreamCount = 0
+        latestCaptureFPS = 0
         captureFPS = 0
         // 先停输出，再释放设备，避免停止过程中继续覆盖原始状态。
         for runner in existingRunners { await runner.stopAndWait() }
@@ -1729,8 +1733,7 @@ public final class AppController: ObservableObject {
     }
 
     private func updateStatsTimerState() {
-        let shouldRun = isCapturing || isUIVisible
-        if shouldRun {
+        if isCapturing {
             if statsTimer == nil {
                 let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
@@ -1888,9 +1891,11 @@ public final class AppController: ObservableObject {
     private func tickStatsTimer() {
         checkWLEDOwnership()
         guard isUIVisible else {
-            statsLock.withLock {
+            latestCaptureFPS = statsLock.withLock {
+                let count = capturedCountWindow
                 capturedCountWindow = 0
                 sentCountByInstance.removeAll(keepingCapacity: true)
+                return Double(count)
             }
             return
         }
@@ -1906,8 +1911,9 @@ public final class AppController: ObservableObject {
             return (cap, sent, dropped, res, border)
         }
 
-        captureFPS = Double(snap.0)
-        hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
+        latestCaptureFPS = Double(snap.0)
+        if captureFPS != latestCaptureFPS { captureFPS = latestCaptureFPS }
+        var updates = runtimeStates
         for inst in config.instances {
             var rt = runtimeStates[inst.id] ?? InstanceRuntimeState()
             rt.sentFPS = Double(snap.1[inst.id] ?? 0)
@@ -1922,8 +1928,9 @@ public final class AppController: ObservableObject {
             rt.droppedFrames = (snap.2[inst.id] ?? 0) + (counts?.coalesced ?? 0) + (counts?.expired ?? 0)
             if let r = snap.3[inst.id] { rt.resolution = r }
             if let b = snap.4[inst.id] { rt.detectedBorder = b }
-            runtimeStates[inst.id] = rt
+            if updates[inst.id] != rt { updates[inst.id] = rt }
         }
+        if runtimeStates != updates { runtimeStates = updates }
     }
 
     // MARK: - Power and user-presence lifecycle
@@ -2049,10 +2056,22 @@ public final class AppController: ObservableObject {
 
     // MARK: - System Actions
 
+    public func refreshCapturePermission() {
+        let allowed = ScreenCaptureManager.hasScreenCapturePermission()
+        guard hasPermission != allowed else { return }
+        hasPermission = allowed
+        if !allowed {
+            displays = []
+        } else if globalError == ScreenCaptureError.permissionDenied.localizedDescription {
+            globalError = nil
+        }
+    }
+
     public func refreshDisplays() async {
-        hasPermission = ScreenCaptureManager.hasScreenCapturePermission()
+        refreshCapturePermission()
         guard hasPermission else { return }
-        displays = (try? await ScreenCaptureManager.listDisplays()) ?? []
+        let available = (try? await ScreenCaptureManager.listDisplays()) ?? []
+        if hasPermission { displays = available }
     }
 
     public func requestPermissionAndOpenSettings() {

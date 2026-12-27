@@ -156,6 +156,19 @@ public struct WLEDLayoutConfig: Codable, Equatable, Sendable {
         max(totalLEDs, min(16384, hardwareLEDCount))
     }
 
+    /// Use the same physical mapping as DDP. Overlapping exclusions count
+    /// once, and hardware beyond the configured strip is never counted.
+    public var mappingSummary: String {
+        let mapped = WLEDDDPProtocol.activePhysicalIndices(layout: self).count
+        let excluded = (0..<outputLEDCount).lazy.filter { isPhysicalLEDOff($0) }.count
+        let unassigned = outputLEDCount - mapped - excluded
+        var parts = ["实际映射 \(mapped) 颗", "屏蔽 \(excluded) 颗"]
+        if unassigned > 0 { parts.append("未分配 \(unassigned) 颗") }
+        parts.append("总输出 \(outputLEDCount) 颗")
+        if mapped < totalLEDs { parts.append("有 \(totalLEDs - mapped) 个取色位置没有对应灯珠") }
+        return parts.joined(separator: " · ")
+    }
+
     public var normalizedStartOffset: Int {
         let total = totalLEDs
         guard total > 0 else { return 0 }

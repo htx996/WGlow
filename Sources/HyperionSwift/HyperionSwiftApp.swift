@@ -78,8 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard controller.config.needsSetup else { return }
-        Task { await controller.refreshDisplays() }
+        let wasAllowed = controller.hasPermission
+        controller.refreshCapturePermission()
+        if controller.hasPermission && (!wasAllowed || controller.config.needsSetup || controller.displays.isEmpty) {
+            Task { await controller.refreshDisplays() }
+        }
     }
 
     /// 点击设置窗口内任意非输入框空白区域时，自动取消当前输入框焦点（蓝色选框）
@@ -261,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
         guard !popover.isShown else { return }
+        controller.refreshCapturePermission()
         resizePopover(forOpening: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         updateUIVisibility()
@@ -296,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             statusText = message
         } else if controller.isCapturing {
             let enabledCount = controller.config.instances.filter(\.isEnabled).count
-            statusText = String(format: "%d 个实例同步中 · %.0f fps", enabledCount, controller.captureFPS)
+            statusText = String(format: "%d 个实例同步中 · %.0f fps", enabledCount, controller.latestCaptureFPS)
         } else {
             statusText = "已待机"
         }

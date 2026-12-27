@@ -54,7 +54,8 @@ struct MenuBarView: View {
     private var devices: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !controller.hasPermission { permissionBanner }
-            if let message = controller.globalError, !message.isEmpty {
+            if let message = controller.globalError, !message.isEmpty,
+               controller.hasPermission || message != ScreenCaptureError.permissionDenied.localizedDescription {
                 errorBanner(message)
             }
             if let message = controller.displayWaitMessage {

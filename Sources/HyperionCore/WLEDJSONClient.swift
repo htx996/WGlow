@@ -103,6 +103,15 @@ public struct WLEDEffectItem: Equatable, Identifiable, Sendable {
     }
 }
 
+public extension Array where Element == WLEDEffectItem {
+    func matchingEffects(_ query: String) -> [WLEDEffectItem] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return self }
+        let id = Int(text.hasPrefix("#") ? String(text.dropFirst()) : text)
+        return filter { $0.id == id || $0.name.localizedCaseInsensitiveContains(text) }
+    }
+}
+
 public enum WLEDJSONError: LocalizedError {
     case invalidURL
     case httpError(Int)
@@ -415,9 +424,12 @@ public final class WLEDJSONClient: @unchecked Sendable {
             udpSync = nil
         }
 
-        let effects = effectNames.enumerated().map { idx, label in
-            WLEDEffectItem(id: idx, name: label)
-        }.filter { !$0.name.isEmpty }
+        // WLED uses array offsets as protocol IDs. Filter only after indexing.
+        let effects = effectNames.enumerated().compactMap { idx, label -> WLEDEffectItem? in
+            let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.uppercased() != "RSVD" else { return nil }
+            return WLEDEffectItem(id: idx, name: name)
+        }
 
         var result = WLEDDeviceInfo(
             name: name,
