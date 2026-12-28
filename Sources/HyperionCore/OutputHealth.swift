@@ -55,6 +55,7 @@ struct DeviceObservation {
 /// network errors, payloads, display names, user labels or endpoint addresses.
 struct HealthLog {
     enum Event: String {
+        case suspend, wakeConfirmed, wakeReconciled, wakeRetry, captureStalled
         case start, stop, displaysPending, connecting, captureFailed, ddpConfirmed, retry
         case offline, pathChanged, rediscovered, deviceRestart, sourceYield, manual, resume
         case websocket, polling, identityRejected, releaseFailed, release, failed, awaitingDDP
@@ -71,7 +72,7 @@ struct HealthLog {
         records.append("\(Int(Date().timeIntervalSince1970)) #\(n) \(event.rawValue) \(value)")
     }
     var report: String {
-        "WGlow 0.1.32\nunix-time device event value\n" + records.joined(separator: "\n") + "\n"
+        "WGlow 0.1.33\nunix-time device event value\n" + records.joined(separator: "\n") + "\n"
     }
 }
 

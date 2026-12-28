@@ -4,6 +4,7 @@ import AppKit
 import CoreVideo
 import CoreGraphics
 import Network
+import notify
 
 public struct InstanceRuntimeState: Equatable, Sendable {
     public var stage = ""
@@ -64,6 +65,7 @@ private struct StreamSignature: Hashable {
 private final class SharedStreamGroup: @unchecked Sendable {
     let signature: StreamSignature
     let captureManager: ScreenCaptureManager
+    var probeTask: Task<Void, Never>? // Main actor only.
     let imageProcessor: ImageProcessor
     var memberInstanceIDs: [UUID] = []
     var retired = Set<UUID>() // Main actor only.
@@ -344,13 +346,13 @@ public final class AppController: ObservableObject {
         var yielded = false
         var resumeOnPower = false
 
-        func release(using client: WLEDJSONClient, power: WLEDReleasePower) async throws {
+        func release(using client: WLEDJSONClient, reader: WLEDJSONClient, power: WLEDReleasePower) async throws {
             if yielded {
-                try await record.recover(read: { try await client.readRealtimeState(config: server) },
+                try await record.recover(read: { try await reader.readRealtimeState(config: server) },
                                          write: { try await client.setState($0, config: server) })
                 return
             }
-            let current = try await client.readRealtimeState(config: server)
+            let current = try await reader.readRealtimeState(config: server)
             let payload = try record.restoration(current: current, power: power, localIP: localIP)
             try await client.setState(payload, config: server)
         }
@@ -412,11 +414,11 @@ public final class AppController: ObservableObject {
         defer { recoveringWLED = false }
         await withTaskGroup(of: (UUID, String?).self) { tasks in
             for (id, record) in pending {
-                tasks.addTask { [wledJSONClient] in
+                tasks.addTask { [wledJSONClient, reader = stateReader] in
                     for attempt in 0...1 {
                         do {
                             try await record.recover(
-                                read: { try await wledJSONClient.readRealtimeState(config: record.server) },
+                                read: { try await reader.readRealtimeState(config: record.server) },
                                 write: { try await wledJSONClient.setState($0, config: record.server) }
                             )
                             return (id, nil)
@@ -535,6 +537,15 @@ public final class AppController: ObservableObject {
 
     private var statsTimer: Timer?
     private var powerGate = CapturePowerGate()
+    private var unlockToken: Int32?
+    private var wakeRecovery: WakeRecovery?
+    private var wakeReader: WLEDJSONClient?
+    private var stateReader: WLEDJSONClient {
+        guard let wakeReader, wakeRecovery?.fastRead(at: ProcessInfo.processInfo.systemUptime) == true else {
+            return wledJSONClient
+        }
+        return wakeReader
+    }
     private var resumeTask: Task<Void, Never>?
     private var isShuttingDown = false
 
@@ -1017,7 +1028,7 @@ public final class AppController: ObservableObject {
     /// 生命周期请求串行化。旧任务若发生 await 重入，不得覆盖新请求。
     private func requestCapture(_ running: Bool,
                                 takeover: (id: UUID, server: WLEDServerConfig)? = nil,
-                                power: WLEDReleasePower? = nil) async {
+                                power: WLEDReleasePower? = nil, afterWake: Bool = false) async {
         guard !running || !isShuttingDown else { return }
         if running && !isReadyToStart {
             rememberPendingResume()
@@ -1027,6 +1038,10 @@ public final class AppController: ObservableObject {
             return
         }
         if running { cancelPendingResume() }
+        // This session is used only for probes, never for device writes or normal ownership checks.
+        wakeReader?.cancelPendingReads()
+        wakeReader = afterWake ? WLEDJSONClient(timeout: 1) : nil
+        wakeRecovery = afterWake ? WakeRecovery(startedAt: ProcessInfo.processInfo.systemUptime) : nil
         let releasePower = power ?? (running ? .restorePreviousPower : config.powerPolicy.onStop)
         requestedReleasePower = releasePower
         captureRequested = running
@@ -1153,7 +1168,8 @@ public final class AppController: ObservableObject {
                         continue
                     }
                     let explicitlyAuthorized = takeover?.id == inst.id && takeover?.server == inst.wled
-                    let original = try await wledJSONClient.prepareRealtimeSnapshot(
+                    let reader = explicitlyAuthorized ? wledJSONClient : stateReader
+                    let original = try await reader.prepareRealtimeSnapshot(
                         config: inst.wled, allowTakeover: explicitlyAuthorized,
                         checkCurrent: {
                             guard self.lifecycleGeneration == generation,
@@ -1163,6 +1179,10 @@ public final class AppController: ObservableObject {
                         }
                     )
                     guard lifecycleGeneration == generation else { return }
+                    guard isReadyToStart else {
+                        retryIDs.insert(inst.id)
+                        continue
+                    }
                     if awaitingExternal.contains(inst.id) {
                         let now = ProcessInfo.processInfo.systemUptime
                         if !original.isOn || (original.liveOverride ?? 0) != 0 { externalIdleSince[inst.id] = nil }
@@ -1296,34 +1316,7 @@ public final class AppController: ObservableObject {
         var failedIDs = [UUID]()
         for group in groups.values {
             guard lifecycleGeneration == generation else { return }
-            let memberIDs = group.memberInstanceIDs
-            group.captureManager.onFrame = { [weak self, weak group] pixelBuffer in
-                guard let self, let group else { return }
-                self.handleFrame(pixelBuffer: pixelBuffer, group: group, memberIDs: memberIDs)
-            }
-            group.captureManager.onError = { [weak self, weak group] error in
-                Task { @MainActor in
-                    guard let self, let group, self.streamGroups[group.signature] === group else { return }
-                    if let captureError = error as? ScreenCaptureError, case .unexpectedFrameFormat = captureError {
-                        self.globalError = captureError.localizedDescription
-                        self.invalidate(group, reason: captureError.localizedDescription)
-                    } else {
-                        self.invalidate(group, reason: error.wglowMessage)
-                    }
-                }
-            }
-            group.captureManager.onDisplaysChanged = { [weak self, weak group] in
-                Task { @MainActor in
-                    guard let self, let group, self.streamGroups[group.signature] === group else { return }
-                    let snapshot = try? await ScreenCaptureManager.listDisplays()
-                    guard self.streamGroups[group.signature] === group else { return }
-                    let plan = CaptureDisplayPlan(instances: self.config.instances, displays: snapshot ?? [])
-                    guard group.memberInstanceIDs.contains(where: {
-                        !group.retired.contains($0) && plan.targets[$0]?.id != group.signature.displayID
-                    }) else { return }
-                    self.invalidate(group, reason: "显示器配置变化，正在重新连接")
-                }
-            }
+            bindCaptureCallbacks(group)
 
             do {
                 try await group.captureManager.start(config: group.captureConfig, snapshot: snapshot,
@@ -1332,8 +1325,8 @@ public final class AppController: ObservableObject {
                 startedCount += 1
             } catch {
                 globalError = error.wglowMessage
-                failedIDs.append(contentsOf: memberIDs)
-                for id in memberIDs {
+                failedIDs.append(contentsOf: group.memberInstanceIDs)
+                for id in group.memberInstanceIDs {
                     updateRuntime(id: id) { $0.lastError = error.wglowMessage; $0.status = .failed(error.wglowMessage) }
                 }
             }
@@ -1431,6 +1424,7 @@ public final class AppController: ObservableObject {
         // Never mutate the frozen capture-thread runner arrays while streaming.
         for group in Array(streamGroups.values) where group.memberInstanceIDs.allSatisfy({ group.retired.contains($0) || runners[$0] == nil }) {
             streamGroups.removeValue(forKey: group.signature)
+            group.probeTask?.cancel()
             await group.captureManager.stop()
         }
         guard lifecycleGeneration == generation else { return }
@@ -1448,6 +1442,8 @@ public final class AppController: ObservableObject {
             Task { [weak self] in await self?.refreshDeviceInfo(for: inst.id) }
         }
         if retryIDs.isEmpty {
+            wakeRecovery = nil
+            wakeReader = nil
             recoveryDelay = 1
             if !isCapturing {
                 captureRequested = false
@@ -1455,6 +1451,37 @@ public final class AppController: ObservableObject {
             }
         }
         scheduleRetry()
+    }
+
+    private func bindCaptureCallbacks(_ group: SharedStreamGroup) {
+        let memberIDs = group.memberInstanceIDs
+        group.captureManager.onFrame = { [weak self, weak group] pixelBuffer in
+            guard let self, let group else { return }
+            self.handleFrame(pixelBuffer: pixelBuffer, group: group, memberIDs: memberIDs)
+        }
+        group.captureManager.onError = { [weak self, weak group] error in
+            Task { @MainActor in
+                guard let self, let group, self.streamGroups[group.signature] === group else { return }
+                if let captureError = error as? ScreenCaptureError, case .unexpectedFrameFormat = captureError {
+                    self.globalError = captureError.localizedDescription
+                    self.invalidate(group, reason: captureError.localizedDescription)
+                } else {
+                    self.invalidate(group, reason: error.wglowMessage)
+                }
+            }
+        }
+        group.captureManager.onDisplaysChanged = { [weak self, weak group] in
+            Task { @MainActor in
+                guard let self, let group, self.streamGroups[group.signature] === group else { return }
+                let snapshot = try? await ScreenCaptureManager.listDisplays()
+                guard self.streamGroups[group.signature] === group else { return }
+                let plan = CaptureDisplayPlan(instances: self.config.instances, displays: snapshot ?? [])
+                guard group.memberInstanceIDs.contains(where: {
+                    !group.retired.contains($0) && plan.targets[$0]?.id != group.signature.displayID
+                }) else { return }
+                self.invalidate(group, reason: "显示器配置变化，正在重新连接")
+            }
+        }
     }
 
     private func waitForDisplays(_ ids: Set<UUID>, generation: UInt64) {
@@ -1488,7 +1515,9 @@ public final class AppController: ObservableObject {
 
     private func scheduleRetry() {
         guard !retryIDs.isEmpty, captureRequested, !isShuttingDown, recoveryTask == nil else { return }
-        let delay = recoveryDelay
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay = wakeRecovery?.retryDelay(at: now, normal: recoveryDelay) ?? recoveryDelay
+        if delay < recoveryDelay { health.add(.wakeRetry, value: Int(delay)) }
         recoveryDelay = min(30, delay * 2)
         let generation = lifecycleGeneration
         for id in retryIDs {
@@ -1527,6 +1556,7 @@ public final class AppController: ObservableObject {
         }
         for group in Array(streamGroups.values) where group.memberInstanceIDs.allSatisfy({ group.retired.contains($0) || runners[$0] == nil }) {
             streamGroups[group.signature] = nil
+            group.probeTask?.cancel()
             await group.captureManager.stop()
         }
         guard lifecycleGeneration == generation else { return }
@@ -1538,11 +1568,12 @@ public final class AppController: ObservableObject {
 
     private func repairAddress(_ id: UUID, generation: UInt64) async {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - (lastSearch[id] ?? -100) >= 30,
+        guard wakeRecovery?.deferDiscovery(at: now) != true,
+              now - (lastSearch[id] ?? -100) >= 30,
               let old = config.instances.first(where: { $0.id == id && $0.isEnabled })?.wled,
               let mac = old.deviceID ?? journal?.records[id]?.original.deviceID else { return }
         lastSearch[id] = now
-        if let state = try? await wledJSONClient.readRealtimeState(config: old, compact: true), state.deviceID == mac { return }
+        if let state = try? await stateReader.readRealtimeState(config: old, compact: true), state.deviceID == mac { return }
         guard generation == lifecycleGeneration, let device = await WLEDDiscoveryService.rediscover(mac) else { return }
         var updated = old
         updated.host = device.host
@@ -1591,7 +1622,7 @@ public final class AppController: ObservableObject {
         lease.pendingReleasePower = finalPower
         wledLeases[id] = lease
         do {
-            try await lease.release(using: wledJSONClient, power: finalPower)
+            try await lease.release(using: wledJSONClient, reader: stateReader, power: finalPower)
             health.add(.release, id)
             // Only our acknowledged release carries an explicit power command.
             // If we yielded, another controller owns the light and its power.
@@ -1634,7 +1665,10 @@ public final class AppController: ObservableObject {
         resetStatistics()
         // 先停输出，再释放设备，避免停止过程中继续覆盖原始状态。
         for runner in existingRunners { await runner.stopAndWait() }
-        for group in existingGroups { await group.captureManager.stop() }
+        for group in existingGroups {
+            group.probeTask?.cancel()
+            await group.captureManager.stop()
+        }
 
         for id in Array(wledLeases.keys) {
             if explicitStop || wledLeases[id]?.pendingReleasePower == nil {
@@ -1674,6 +1708,8 @@ public final class AppController: ObservableObject {
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        group.captureManager.watchdog.received(
+            FrameSample(base: base, width: width, height: height, rowBytes: rowBytes, hdr: hdr), at: captured)
         let processor = group.imageProcessor
         let cfg = group.captureConfig
 
@@ -1723,7 +1759,7 @@ public final class AppController: ObservableObject {
 
     private func updateStatsTimerState() {
         resetStatistics()
-        if isCapturing && (diagnostics.isVisible || runners.values.contains(where: { $0.wledClient != nil })) {
+        if isCapturing {
             if statsTimer == nil {
                 let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
@@ -1880,10 +1916,82 @@ public final class AppController: ObservableObject {
         config.instances.first(where: { $0.id == id })?.wled.policy ?? SourcePolicy()
     }
 
+    private func canProbe(_ group: SharedStreamGroup) -> Bool {
+        captureRequested && !isShuttingDown && lifecycleTask == nil &&
+            streamGroups[group.signature] === group && group.memberInstanceIDs.contains {
+                !group.retired.contains($0) && runners[$0] != nil && !retryIDs.contains($0)
+                    && manualWrites[$0] == nil && !state(for: $0).isPausedForOverride
+            } && isReadyToStart
+    }
+
+    /// Replace only the failed input. Keep the existing output sockets, paused
+    /// sources and lease journal intact. The normal retry path handles a lost display.
+    private func replaceCapture(_ old: SharedStreamGroup, snapshot: ScreenCaptureManager.Snapshot,
+                                generation: UInt64) async {
+        guard lifecycleGeneration == generation, streamGroups[old.signature] === old else { return }
+        let fresh = SharedStreamGroup(signature: old.signature, captureConfig: old.captureConfig)
+        fresh.memberInstanceIDs = old.memberInstanceIDs
+        fresh.retired = old.retired
+        fresh.wledRunners = old.wledRunners
+        fresh.hyperionRunners = old.hyperionRunners
+        fresh.needsFullRGB = old.needsFullRGB
+        fresh.shareMappedHDR = old.shareMappedHDR
+        bindCaptureCallbacks(fresh)
+        streamGroups[old.signature] = fresh
+        await old.captureManager.stop()
+        guard generation == lifecycleGeneration else { return }
+        guard isReadyToStart else {
+            invalidate(fresh, reason: "正在等待显示器唤醒")
+            return
+        }
+        do {
+            try await fresh.captureManager.start(config: fresh.captureConfig, snapshot: snapshot,
+                                                 resolvedID: fresh.signature.displayID)
+        } catch {
+            guard generation == lifecycleGeneration else { return }
+            invalidate(fresh, reason: error.wglowMessage)
+        }
+    }
+
+    private func checkCaptureProgress() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        for group in streamGroups.values where group.probeTask == nil {
+            let watchdog = group.captureManager.watchdog
+            guard let stamp = watchdog.beginProbe(at: now), canProbe(group) else { continue }
+            let generation = lifecycleGeneration
+            group.probeTask = Task { @MainActor [weak self, weak group] in
+                guard let group else { return }
+                defer { group.probeTask = nil }
+                guard self?.canProbe(group) == true else { return }
+                let sample = await group.captureManager.probeFrame()
+                guard let self, !Task.isCancelled, self.lifecycleGeneration == generation,
+                      self.canProbe(group), watchdog.stalled(since: stamp, comparedWith: sample) else { return }
+                let snapshot = try? await ScreenCaptureManager.Snapshot()
+                guard !Task.isCancelled, self.lifecycleGeneration == generation,
+                      self.canProbe(group), watchdog.stalled(since: stamp, comparedWith: sample) else { return }
+                self.health.add(.captureStalled)
+                let plan = CaptureDisplayPlan(instances: self.config.instances, displays: snapshot?.displays ?? [])
+                guard let snapshot, group.memberInstanceIDs.allSatisfy({
+                    group.retired.contains($0) || plan.targets[$0]?.id == group.signature.displayID
+                }) else {
+                    self.invalidate(group, reason: "显示器配置变化，正在重新连接")
+                    return
+                }
+                let task = Task { @MainActor in
+                    await self.replaceCapture(group, snapshot: snapshot, generation: generation)
+                }
+                self.lifecycleTask = task
+                await task.value
+                if self.lifecycleGeneration == generation { self.lifecycleTask = nil }
+            }
+        }
+    }
+
     // The ownership watchdog must run even when all UI is hidden.
     private func tickStatsTimer() {
         guard isCapturing else { return }
         checkWLEDOwnership()
+        checkCaptureProgress()
         guard diagnostics.isVisible, let before = previousStats else { return }
         let current = diagnosticSnapshot()
         let elapsed = current.elapsed(since: before)
@@ -2023,6 +2131,7 @@ public final class AppController: ObservableObject {
     private var observers = [(NotificationCenter, NSObjectProtocol)]()
 
     deinit {
+        if let unlockToken { notify_cancel(unlockToken) }
         for (center, token) in observers { center.removeObserver(token) }
         statsTimer?.invalidate()
         performanceTask?.cancel()
@@ -2034,6 +2143,17 @@ public final class AppController: ObservableObject {
 
     private func registerSleepWakeNotifications() {
         let nc = NSWorkspace.shared.notificationCenter
+        // Independent loginwindow signal for missed distributed unlock notifications.
+        // Never start from this signal alone. The same console/display gate runs below.
+        var token: Int32 = 0
+        if notify_register_dispatch("com.apple.sessionagent.screenIsUnlocked", &token, .main, { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.powerGate.locked else { return }
+                await self.handlePowerEvent(.lock(false))
+            }
+        }) == NOTIFY_STATUS_OK {
+            unlockToken = token
+        }
         let dnc = DistributedNotificationCenter.default()
         for (name, event) in [
             (NSNotification.Name("com.apple.screenIsLocked"), CapturePowerGate.Event.lock(true)),
@@ -2081,7 +2201,10 @@ public final class AppController: ObservableObject {
         resumeTask?.cancel()
         resumeTask = nil
         if powerGate.shouldSuspend(policy: config.powerPolicy) {
-            if captureRequested { rememberPendingResume() }
+            if captureRequested {
+                health.add(.suspend)
+                rememberPendingResume()
+            }
             if captureRequested || isCapturing || locatingInstanceID != nil {
                 await requestCapture(false, power: .turnOff)
             }
@@ -2091,27 +2214,27 @@ public final class AppController: ObservableObject {
 
     private func scheduleResumeIfReady() {
         guard !isShuttingDown, powerGate.pendingResume, config.powerPolicy.resumeAfterWake,
-              powerGate.allInhibitorsCleared, resumeTask == nil else { return }
+              !powerGate.locked, resumeTask == nil else { return }
         resumeTask = Task { @MainActor [weak self] in
-            // A notification can wake the display without unlocking it or generating HID input.
-            // Re-check after a short delay, and only poll while OS inhibitors are clear.
+            var delay: UInt64 = 650_000_000
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
                 guard let self, !Task.isCancelled, !self.isShuttingDown,
-                      self.powerGate.pendingResume, self.config.powerPolicy.resumeAfterWake,
-                      self.powerGate.allInhibitorsCleared else { return }
+                      self.powerGate.pendingResume, self.config.powerPolicy.resumeAfterWake else { return }
                 let session = Self.currentSession()
-                if self.powerGate.mayResume(
-                    policy: self.config.powerPolicy,
-                    sessionReady: session.available && session.onConsole != false && !session.locked,
-                    displayReady: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
-                    input: Self.inputCounters()
-                ) {
+                let display = CGMainDisplayID()
+                let ready = session.available && session.onConsole == true && !session.locked
+                let awake = CGDisplayIsActive(display) != 0 && CGDisplayIsAsleep(display) == 0
+                let stale = !self.powerGate.allInhibitorsCleared
+                if self.powerGate.reconcileWake(policy: self.config.powerPolicy, sessionReady: ready,
+                                                displayReady: awake, input: Self.inputCounters()) {
+                    self.health.add(stale ? .wakeReconciled : .wakeConfirmed)
                     self.resumeTask = nil
-                    self.cancelPendingResume()
-                    await self.requestCapture(true)
+                    await self.requestCapture(true, afterWake: true)
                     return
                 }
+                // Back off during sleep. A new notification resets the wait immediately.
+                delay = ready && awake ? 1_200_000_000 : min(15_000_000_000, delay * 2)
             }
         }
     }

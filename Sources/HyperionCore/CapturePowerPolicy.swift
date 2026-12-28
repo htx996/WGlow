@@ -52,6 +52,7 @@ struct CapturePowerGate {
     private(set) var pendingResume = false
     private var baseline: [UInt32] = []
     private var unlockedSinceSuspend = false
+    private var confirmingWake = false
 
     var allInhibitorsCleared: Bool {
         !locked && !displayAsleep && !systemAsleep && !sessionInactive
@@ -64,6 +65,7 @@ struct CapturePowerGate {
     }
 
     mutating func observe(_ event: Event, input: [UInt32]) {
+        confirmingWake = false
         let newInhibitor: Bool
         switch event {
         case .lock(let value):
@@ -94,9 +96,33 @@ struct CapturePowerGate {
     }
 
     mutating func cancelResume() {
+        confirmingWake = false
         pendingResume = false
         baseline.removeAll()
         unlockedSinceSuspend = false
+    }
+
+    /// Lost workspace notifications must not strand a pending resume. A lock
+    /// latch, however, can only be cleared by an explicit unlock event.
+    mutating func reconcileWake(policy: CapturePowerPolicy, sessionReady: Bool,
+                                displayReady: Bool, input: [UInt32]) -> Bool {
+        guard pendingResume, policy.resumeAfterWake, !locked, sessionReady, displayReady,
+              unlockedSinceSuspend || input != baseline else {
+            confirmingWake = false
+            return false
+        }
+        if !allInhibitorsCleared {
+            // Do not overrule a sleep transition on a single, possibly stale snapshot.
+            guard confirmingWake else {
+                confirmingWake = true
+                return false
+            }
+            displayAsleep = false
+            systemAsleep = false
+            sessionInactive = false
+        }
+        confirmingWake = false
+        return mayResume(policy: policy, sessionReady: sessionReady, displayReady: displayReady, input: input)
     }
 
     /// No new input means no automatic wake, even when the display wakes without locking.

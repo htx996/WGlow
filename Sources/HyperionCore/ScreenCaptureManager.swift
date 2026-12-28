@@ -111,6 +111,9 @@ public enum ScreenCaptureError: LocalizedError {
 public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let captureQueue: DispatchQueue
     private var stream: SCStream?
+    let watchdog = CaptureWatchdog()
+    private let probeLock = NSLock()
+    private var probeSource: (SCContentFilter, SCStreamConfiguration)?
     private var expectedPixelFormat: OSType = kCVPixelFormatType_32BGRA
     private var formatErrorReported = false
 
@@ -239,17 +242,35 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
         }
 
         self.stream = newStream
+        probeLock.withLock { probeSource = (filter, streamConfig) }
     }
 
     public func stop() async {
         guard let existing = stream else { return }
         stream = nil
+        probeLock.withLock { probeSource = nil }
         try? existing.removeStreamOutput(self, type: .screen)
         do {
             try await existing.stopCapture()
         } catch {
             // 忽略停止阶段的已断开错误
         }
+    }
+
+    /// Run only after prolonged silence, using the live stream's display, crop,
+    /// pixel format and scale. A failed check is not evidence of a stall.
+    func probeFrame() async -> FrameSample? {
+        guard let (filter, config) = probeLock.withLock({ probeSource }), !Task.isCancelled,
+              let sample = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config),
+              !Task.isCancelled, let buffer = CMSampleBufferGetImageBuffer(sample),
+              CVPixelBufferGetPixelFormatType(buffer) == config.pixelFormat,
+              CVPixelBufferGetWidth(buffer) == config.width, CVPixelBufferGetHeight(buffer) == config.height,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        return FrameSample(base: base, width: config.width, height: config.height,
+                           rowBytes: CVPixelBufferGetBytesPerRow(buffer),
+                           hdr: config.pixelFormat == kCVPixelFormatType_ARGB2101010LEPacked)
     }
 
     // MARK: - SCStreamOutput
@@ -268,6 +289,7 @@ public final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDeleg
                     if CFNumberGetValue(unsafeBitCast(cfVal, to: CFNumber.self), .nsIntegerType, &statusRaw),
                        let status = SCFrameStatus(rawValue: statusRaw),
                        status != .complete && status != .started {
+                        if status == .idle { watchdog.received(nil, at: DispatchTime.now().uptimeNanoseconds) }
                         return
                     }
                 }

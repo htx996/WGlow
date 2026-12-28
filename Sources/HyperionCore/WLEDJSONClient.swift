@@ -196,6 +196,12 @@ public final class WLEDJSONClient: @unchecked Sendable {
 
     deinit { session.invalidateAndCancel() }
 
+    func cancelPendingReads() {
+        session.getAllTasks { tasks in
+            for task in tasks where task.originalRequest?.httpMethod == "GET" { task.cancel() }
+        }
+    }
+
     public func fetchDeviceInfo(config: WLEDServerConfig) async throws -> WLEDDeviceInfo {
         guard let url = config.baseHTTPURL?.appendingPathComponent("json") else {
             throw WLEDJSONError.invalidURL
