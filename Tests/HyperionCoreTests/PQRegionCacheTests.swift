@@ -6,8 +6,11 @@ struct PQRegionCacheTests {
     @Test(arguments: ColorSamplingMode.allCases)
     func exactReuse(mode: ColorSamplingMode) {
         let width = 96, height = 54, stride = 103
-        var pixels = (0..<(height * stride)).map { i in
-            UInt32((200+i%410)<<20) | UInt32((310+i%330)<<10) | UInt32(270+i%200)
+        var pixels: [UInt32] = (0..<(height * stride)).map { i in
+            let red = UInt32(200 + i % 410)
+            let green = UInt32(310 + i % 330)
+            let blue = UInt32(270 + i % 200)
+            return (red << 20) | (green << 10) | blue
         }
         var layout = WLEDLayoutConfig(topCount: 35, rightCount: 18, bottomCount: 28, leftCount: 19,
             startOffset: 81, blacklistStart: 100, blacklistCount: 20)
