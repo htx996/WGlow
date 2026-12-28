@@ -24,6 +24,7 @@ private struct SettingsFormHeight: ViewModifier {
 }
 
 struct SettingsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var controller: AppController
 
     var onDiagnostics: () -> Void = {}
@@ -44,8 +45,8 @@ struct SettingsView: View {
             guard self.form > 0, total != previous else { return }
             pending?.cancel()
             pending = Task {
-                // Wait for grouped forms and outgoing tab transitions to settle.
-                do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+                // Coalesce the successive row estimates of a grouped form.
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
                 report(total)
             }
         }
@@ -87,24 +88,23 @@ struct SettingsView: View {
                     : 0
 
                 VStack(spacing: 0) {
-                    ZStack {
-                        Group {
-                            switch activeTab {
-                            case 1: layoutTab(index: idx)
-                            case 2: colorAndSmoothingTab(index: idx)
-                            case 3: captureTab(index: idx)
-                            case 4: generalTab
-                            default: connectionTab(index: idx)
-                            }
+                    // Replace the form once. Fading both grouped forms during a window
+                    // resize forces AppKit to lay out every row on every animation frame.
+                    Group {
+                        switch activeTab {
+                        case 1: layoutTab(index: idx)
+                        case 2: colorAndSmoothingTab(index: idx)
+                        case 3: captureTab(index: idx)
+                        case 4: generalTab
+                        default: connectionTab(index: idx)
                         }
-                        .modifier(SettingsFormHeight(tab: activeTab) { height in
-                            let selected = controller.selectedSettingsTab
-                            guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
-                            size.update(form: height, report: onContentHeight)
-                        })
-                        .transition(.opacity)
                     }
-                    .feedback(for: activeTab)
+                    .modifier(SettingsFormHeight(tab: activeTab) { height in
+                        let selected = controller.selectedSettingsTab
+                        guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
+                        size.update(form: height, report: onContentHeight)
+                    })
+                    .animation(nil, value: activeTab)
                     .id(controller.config.instances[idx].id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     VStack(spacing: 0) {
@@ -142,6 +142,7 @@ struct SettingsView: View {
                 welcomeForm
             }
         }
+        .environment(\.windowMotion, !reduceMotion)
         .sheet(isPresented: $controller.isPresentingAddWLEDSheet, onDismiss: {
             controller.dismissAddWLEDSheet()
         }) {

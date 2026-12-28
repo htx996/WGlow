@@ -11,7 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let popover = NSPopover()
     private var menuBarHosting: NSHostingController<WindowContent<MenuBarView>>?
     private let menuActivity = WindowActivity()
-    private let settingsActivity = WindowActivity()
     private let effectsActivity = WindowActivity()
     private var resizePending = false
     private var settingsWindow: NSWindow?
@@ -318,7 +317,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func updateWindowVisibility(_ win: NSWindow, hiding: Bool = false) {
         let visible = !hiding && win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
         if win === diagnosticsWindow { controller.diagnostics.isVisible = visible }
-        if win === settingsWindow { settingsActivity.setVisible(visible) }
         if win === effectsWindow { effectsActivity.setVisible(visible) }
     }
 
@@ -438,16 +436,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             onEffects: { [weak self] id in self?.openEffects(id) },
             onContentHeight: { [weak self] height in self?.fitSettingsWindow(contentHeight: height) })
             .frame(minWidth: 640, minHeight: 360)
-        let hosting = NSHostingController(rootView: WindowContent(activity: settingsActivity, content: root))
+        // Reuse the settings view across open/close without invalidating its
+        // entire environment whenever AppKit changes the occlusion state.
+        let hosting = NSHostingController(rootView: root)
+        // AppKit sizes this window from the measured form. Give the hosting
+        // view the intended width before it builds the grouped form.
+        hosting.sizingOptions = []
+        let initial: CGFloat? = controller.selectedSettingsTab == 4 ? WindowLayout.generalHeight : nil
+        let frame = (statusItem?.button?.window?.screen ?? NSScreen.main).map {
+            WindowLayout.settingsFrame(visible: $0.visibleFrame, preferredHeight: initial)
+        }
+        if let frame { hosting.view.setFrameSize(frame.size) }
         let win = NSWindow(contentViewController: hosting)
         win.title = "WGlow 设置"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         win.titleVisibility = .hidden
         win.toolbarStyle = .unified
-        if let screen = statusItem?.button?.window?.screen ?? NSScreen.main {
-            let initial: CGFloat? = controller.selectedSettingsTab == 4 ? WindowLayout.generalHeight : nil
-            win.setFrame(WindowLayout.settingsFrame(visible: screen.visibleFrame, preferredHeight: initial), display: false)
-        }
+        win.contentMinSize = NSSize(width: 640, height: 360)
+        if let frame { win.setFrame(frame, display: false) }
         win.isReleasedWhenClosed = false
         win.delegate = self
         settingsWindow = win
@@ -466,14 +472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame,
                                                preferredHeight: preferred)
         guard frame != win.frame else { return }
-        if contentHeight != nil && settingsActivity.visible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
-                win.animator().setFrame(frame, display: true)
-            }
-        } else {
-            win.setFrame(frame, display: true)
-        }
+        // The form has already measured the final height. Apply it in one layout pass.
+        win.setFrame(frame, display: true)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
