@@ -99,3 +99,34 @@ Apple M4 主机，单屏 2560 × 1440 逻辑分辨率，60 Hz。以 320 × 180�
 - 单元测试覆盖诊断模型的显示与隐藏、主控制器的更新隔离和抖动历史的 60 点上限。
 - 用独立测试进程向统计定时器注入 200 次模拟采样。诊断关闭和开启各 100 次，主控制器的 objectWillChange 事件合计为 0。关闭时无诊断快照，开启时收到模拟发送帧率。
 - 这次验证时 Mac 已锁屏并熄屏。尚未在真实 WLED 同步期间重新测量 CPU。复测时使用相同的 320 × 180、25 fps、SDR 和单设备配置，分别记录后台、菜单、通用、设备、诊断和关闭诊断后的进程占用。
+
+## 0.1.26 单路 WLED 的 HDR 处理
+
+Apple M4，320 × 180 的 10 位 PQ 合成画面，映射 100 颗灯珠，物理输出 120 颗。对比 0.1.25 和 0.1.26。每项预热 12 帧，再测 180 帧，交替运行三轮，取每帧进程 CPU 时间的中位数。测试使用固定的曝光与混合系数序列，包含黑边检测、色调映射与 LED 取色，排除屏幕采集、曝光估算、窗口与网络。两版六组浮点输出的校验值均一致。
+
+| 合成场景 | 动态范围 | 0.1.25（微秒/帧） | 0.1.26（微秒/帧） |
+|---|---|---:|---:|
+| 连续色块 | HDR PQ | 198.64 | 31.91 |
+| 高细节 | HDR PQ | 248.69 | 249.33 |
+| 高细节带黑边 | HDR PQ | 194.48 | 197.51 |
+| 连续色块 | 自动 | 1081.17 | 31.69 |
+| 高细节 | 自动 | 1319.55 | 254.07 |
+| 高细节带黑边 | 自动 | 1192.01 | 199.76 |
+
+自动模式的单路边缘取色省去了整帧转换。HDR PQ 原本已按需取色，主要收益来自连续重复的 RGB 值。高细节画面在 HDR PQ 下略慢，不能外推为所有场景的 CPU 改善。实机占用还受屏幕内容、系统采集、窗口操作和调度影响。
+
+在仓库根目录执行以下命令。最后一列为按物理灯珠顺序累计的校验值。
+
+```sh
+tmp=$(mktemp -d)
+git archive 2018cfe Sources/HyperionCore | tar -xf - -C "$tmp"
+swiftc -O -whole-module-optimization -parse-as-library -swift-version 5 -DOLD "$tmp"/Sources/HyperionCore/*.swift scripts/measure_hdr.swift -o "$tmp/before"
+swiftc -O -whole-module-optimization -parse-as-library -swift-version 5 Sources/HyperionCore/*.swift scripts/measure_hdr.swift -o "$tmp/after"
+for version in before after after before before after
+do
+    echo "$version"
+    "$tmp/$version"
+done
+```
+
+另用原生设置窗口和本机 UDP 接收器播放相同的 25 fps 合成色块序列。各阶段测量 100 帧，状态切换和预热不计入。窗口可见性由 AppKit 确认。一次完整复测中，设备页进程 CPU 从 4.35% 降至 2.22%，布局页从 4.09% 降至 2.14%。新版本窗口隐藏时前、后两段分别为 2.04% 和 2.18%。所有阶段均收到 100 个有效包，主控制器在测量时段内未发布变更。该测试未使用 ScreenCaptureKit 实时采集和实体灯带，仅用于比较固定输入下的开窗与隐藏状态。

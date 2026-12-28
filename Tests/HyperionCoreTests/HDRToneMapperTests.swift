@@ -28,6 +28,32 @@ struct HDRToneMapperTests {
         #expect(HDRToneMapper.compressLuminance(10000) < 1)
     }
 
+    @Test func repeatedPixelsPreserveAllRGBBitsAndResetAcrossFrames() {
+        let words = [UInt32.max, 0, 0, packed(470, 502, 390), packed(470, 502, 390) & 0x3fff_ffff,
+                     packed(471, 502, 390), packed(471, 503, 390), packed(471, 503, 391), 0]
+        for (gain, blend) in [(1.0, 0.0), (0.72, 0.41), (1.31, 1.0)] {
+            var mapper = HDRToneMapper.PixelMapper(exposure: gain, sdrBlend: blend)
+            for word in words {
+                #expect(mapper.map(word) == HDRToneMapper.mapFloat(word, exposure: gain, sdrBlend: blend))
+            }
+        }
+    }
+
+    @Test func automaticExposureTracksHighlightsEvenWithAdaptiveToggleOff() throws {
+        let processor = ImageProcessor()
+        let frame = Array(repeating: packed(850, 850, 850), count: 16*16)
+        try frame.withUnsafeBytes { bytes in
+            let address = try #require(bytes.baseAddress)
+            let mapping = processor.pqMapping(base: address, width: 16, height: 16,
+                                              stride: 64, adaptive: false, automatic: true)
+            #expect(processor.detectedHDR && mapping.blend == 0 && mapping.exposure < 1)
+            #expect(processor.hdrBGRAScratch.isEmpty && processor.hdrFloat.isEmpty)
+            let fixed = processor.pqMapping(base: address, width: 16, height: 16,
+                                            stride: 64, adaptive: false, automatic: false)
+            #expect(fixed.exposure == 1 && fixed.blend == 0)
+        }
+    }
+
     @Test("Packed RGB channels and row padding are interpreted correctly")
     func packedChannels() {
         let red = HDRToneMapper.mapPacked(packed(650, 0, 0))

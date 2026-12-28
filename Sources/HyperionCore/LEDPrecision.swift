@@ -100,7 +100,8 @@ struct LEDPrecisionSampler {
     }
 
     mutating func sample(base: UnsafeRawPointer, width: Int, height: Int, stride: Int,
-                         hdr: [SIMD3<Float>]?, pqExposure: Double? = nil, border: DetectedBorder, layout: WLEDLayoutConfig,
+                         hdr: [SIMD3<Float>]?, pqExposure: Double? = nil, sdrBlend: Double = 0,
+                         border: DetectedBorder, layout: WLEDLayoutConfig,
                          calibration c: ColorCalibrationConfig, whiteMix: Double?, whiteGain: Double = 1,
                          region: SegmentRegion? = nil, into out: inout [Double]) {
         guard width > 0, height > 0, stride >= width*4, hdr == nil || hdr?.count == width*height else {
@@ -125,6 +126,7 @@ struct LEDPrecisionSampler {
         else { out.withUnsafeMutableBufferPointer { $0.update(repeating: 0) } }
         let mode = c.samplingMode ?? .mean
         let bytes = base.assumingMemoryBound(to: UInt8.self)
+        var mapper = HDRToneMapper.PixelMapper(exposure: pqExposure ?? 1, sdrBlend: sdrBlend)
         for i in 0..<min(active.count, positions.count) {
             let p = positions[i], idx = p.indexInEdge, n = p.edgeCount
             let horizontal = p.edge == .top || p.edge == .bottom
@@ -138,9 +140,9 @@ struct LEDPrecisionSampler {
                 for col in x..<ex {
                     let k = start + col*4
                     var v: SIMD3<Float>
-                    if let exposure = pqExposure {
+                    if pqExposure != nil {
                         let word = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: k, as: UInt32.self))
-                        v = HDRToneMapper.mapFloat(word, exposure: exposure)
+                        v = mapper.map(word)
                         if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
                     } else if let hdr {
                         v = hdr[(oy+row)*width + ox+col]
@@ -172,7 +174,7 @@ struct SegmentSampler {
     private var scratch = [Double]()
 
     mutating func sample(_ route: WLEDOutputRoute, base: UnsafeRawPointer, width: Int, height: Int,
-                         stride: Int, hdr: [SIMD3<Float>]?, exposure: Double?, border: DetectedBorder,
+                         stride: Int, hdr: [SIMD3<Float>]?, exposure: Double?, sdrBlend: Double = 0, border: DetectedBorder,
                          layout: WLEDLayoutConfig, calibration: ColorCalibrationConfig, into output: inout [Double]) {
         if samplers.count != route.spans.count {
             samplers = Array(repeating: LEDPrecisionSampler(), count: route.spans.count)
@@ -201,7 +203,7 @@ struct SegmentSampler {
                     output.removeAll(); return
                 }
                 samplers[index].sample(base: base, width: width, height: height, stride: stride,
-                    hdr: hdr, pqExposure: exposure, border: border, layout: local, calibration: color,
+                    hdr: hdr, pqExposure: exposure, sdrBlend: sdrBlend, border: border, layout: local, calibration: color,
                     whiteMix: route.whiteMix, whiteGain: route.whiteGain, region: profile.region, into: &scratch)
             }
             guard scratch.count == channels || scratch.count == span.count * channels else {

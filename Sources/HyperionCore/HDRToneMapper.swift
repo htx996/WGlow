@@ -72,6 +72,30 @@ public enum HDRToneMapper {
                 encode(mapped + (bs - mapped) * chroma))
     }
 
+    /// Reuse an exact 10-bit RGB match within this frame. Ignore only the two alpha bits.
+    /// Exposure and the automatic SDR/HDR transition are constant for the mapper's lifetime.
+    struct PixelMapper {
+        let exposure: Double
+        let sdrBlend: Double
+        private var previous: UInt32 = .max
+        private var color: SIMD3<Float> = .zero
+
+        init(exposure: Double, sdrBlend: Double) {
+            self.exposure = exposure
+            self.sdrBlend = sdrBlend
+        }
+
+        @inline(__always)
+        mutating func map(_ word: UInt32) -> SIMD3<Float> {
+            let rgb = word & 0x3fff_ffff
+            if rgb != previous {
+                previous = rgb
+                color = HDRToneMapper.mapFloat(rgb, exposure: exposure, sdrBlend: sdrBlend)
+            }
+            return color
+        }
+    }
+
     /// Source must be a locked l10r pixel buffer with at least stride*height bytes.
     public static func convertToBGRA(baseAddress: UnsafeRawPointer, width: Int, height: Int,
                                      bytesPerRow: Int, into output: inout [UInt8]) -> Bool {
@@ -86,10 +110,11 @@ public enum HDRToneMapper {
         if keepFloat && rgb.count != width*height { rgb = Array(repeating: .zero, count: width*height) }
         let count = width * height * 4
         if output.count != count { output = [UInt8](repeating: 0, count: count) }
+        var mapper = PixelMapper(exposure: exposure, sdrBlend: sdrBlend)
         for y in 0..<height {
             for x in 0..<width {
                 let word = UInt32(littleEndian: baseAddress.loadUnaligned(fromByteOffset: y * bytesPerRow + x * 4, as: UInt32.self))
-                let v = mapFloat(word, exposure: exposure, sdrBlend: sdrBlend)
+                let v = mapper.map(word)
                 if keepFloat { rgb[y*width+x] = v }
                 let i = (y * width + x) * 4
                 output[i] = byte(v.z); output[i + 1] = byte(v.y); output[i + 2] = byte(v.x); output[i + 3] = 255

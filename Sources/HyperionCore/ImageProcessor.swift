@@ -198,7 +198,8 @@ public final class ImageProcessor: @unchecked Sendable {
         height: Int,
         bytesPerRow: Int,
         config: CaptureConfig,
-        pqExposure: Double? = nil
+        pqExposure: Double? = nil,
+        sdrBlend: Double = 0
     ) -> DetectedBorder {
         guard config.blackBorder.enabled else {
             if borderFrameCounter != 0 || !lastMeasuredBorder.isZero {
@@ -214,7 +215,7 @@ public final class ImageProcessor: @unchecked Sendable {
 
         let measured = Self.scanBorderBGRA(
             baseAddress: baseAddress, width: width, height: height, bytesPerRow: bytesPerRow,
-            config: config.blackBorder, pqExposure: pqExposure,
+            config: config.blackBorder, pqExposure: pqExposure, sdrBlend: sdrBlend,
             probeOnly: !scheduled, darkHold: lastMeasuredBorder.isUnknown
         )
         if scheduled {
@@ -252,25 +253,27 @@ public final class ImageProcessor: @unchecked Sendable {
         height: Int,
         bytesPerRow: Int,
         config: BlackBorderConfig,
-        pqExposure: Double? = nil
+        pqExposure: Double? = nil,
+        sdrBlend: Double = 0
     ) -> DetectedBorder {
         scanBorderBGRA(baseAddress: baseAddress, width: width, height: height, bytesPerRow: bytesPerRow,
-                       config: config, pqExposure: pqExposure, probeOnly: false, darkHold: false)
+                       config: config, pqExposure: pqExposure, sdrBlend: sdrBlend, probeOnly: false, darkHold: false)
     }
 
     private static func scanBorderBGRA(
         baseAddress: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int,
-        config: BlackBorderConfig, pqExposure: Double?, probeOnly: Bool, darkHold: Bool
+        config: BlackBorderConfig, pqExposure: Double?, sdrBlend: Double, probeOnly: Bool, darkHold: Bool
     ) -> DetectedBorder {
         let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
         let stepX = max(1, width / 80)
         let stepY = max(1, height / 45)
         let threshold = config.threshold
+        var mapper = HDRToneMapper.PixelMapper(exposure: pqExposure ?? 1, sdrBlend: sdrBlend)
         func black(_ x: Int, _ y: Int) -> Bool {
             let idx = y * bytesPerRow + x * 4
-            if let exposure = pqExposure {
+            if pqExposure != nil {
                 let word = UInt32(littleEndian: baseAddress.loadUnaligned(fromByteOffset: idx, as: UInt32.self))
-                let v = HDRToneMapper.mapFloat(word, exposure: exposure)
+                let v = mapper.map(word)
                 return (max(v.x, v.y, v.z) * 255).rounded() <= Float(threshold)
             }
             // BGRA 顺序：ptr[idx]=B, +1=G, +2=R
@@ -433,11 +436,17 @@ public final class ImageProcessor: @unchecked Sendable {
                                          now: ProcessInfo.processInfo.systemUptime) : 1
     }
 
+    func pqMapping(base: UnsafeRawPointer, width: Int, height: Int, stride: Int,
+                   adaptive: Bool, automatic: Bool) -> (exposure: Double, blend: Double) {
+        let exposure = pqExposure(base: base, width: width, height: height, stride: stride, adaptive: adaptive || automatic)
+        return (exposure, automatic ? hdrAdaptation.sdrBlend : 0)
+    }
+
     func prepareHDR(base: UnsafeRawPointer, width: Int, height: Int, stride: Int, adaptive: Bool, automatic: Bool = false, keepFloat: Bool) -> Bool {
         guard (1...640).contains(width), (1...360).contains(height), stride >= width*4 else { return false }
-        let gain = pqExposure(base: base, width: width, height: height, stride: stride, adaptive: adaptive || automatic)
+        let mapping = pqMapping(base: base, width: width, height: height, stride: stride, adaptive: adaptive, automatic: automatic)
         return HDRToneMapper.convert(baseAddress: base, width: width, height: height, bytesPerRow: stride,
-                                     exposure: gain, keepFloat: keepFloat, sdrBlend: automatic ? hdrAdaptation.sdrBlend : 0, into: &hdrBGRAScratch, rgb: &hdrFloat)
+                                     exposure: mapping.exposure, keepFloat: keepFloat, sdrBlend: mapping.blend, into: &hdrBGRAScratch, rgb: &hdrFloat)
     }
 
     public func process(pixelBuffer: CVPixelBuffer, config: CaptureConfig) -> ProcessedFrame? {

@@ -411,7 +411,8 @@ struct PrecisionOutputCoverage {
 }
 
 extension PrecisionOutputCoverage {
-    @Test func directPQMatchesSharedConversionAtBlackBars() throws {
+    @Test(arguments: [0.0, 0.32, 0.79, 1.0])
+    func directPQMatchesSharedConversionAtBlackBars(blend: Double) throws {
         let w = 96, h = 54, stride = w+4
         var frame = [UInt32](repeating: 0, count: stride*h)
         for y in 8..<46 {
@@ -428,10 +429,10 @@ extension PrecisionOutputCoverage {
             let base = try #require(raw.baseAddress)
             let gain = 0.78
             let ok = HDRToneMapper.convert(baseAddress: base,width: w,height: h,bytesPerRow: stride*4,
-                exposure: gain,keepFloat: true,into: &bgra,rgb: &rgb)
+                exposure: gain,keepFloat: true,sdrBlend: blend,into: &bgra,rgb: &rgb)
             #expect(ok)
             let direct = ImageProcessor.detectBlackBorderBGRA(baseAddress: base,width: w,height: h,bytesPerRow: stride*4,
-                                                              config: config,pqExposure: gain)
+                                                              config: config,pqExposure: gain,sdrBlend: blend)
             try bgra.withUnsafeBytes { mapped in
                 let address = try #require(mapped.baseAddress)
                 let shared = ImageProcessor.detectBlackBorderBGRA(baseAddress: address,width: w,height: h,bytesPerRow: w*4,config: config)
@@ -440,7 +441,7 @@ extension PrecisionOutputCoverage {
                 for mode in ColorSamplingMode.allCases {
                     let calibration = ColorCalibrationConfig(samplingMode: mode)
                     var a = [Double](), b = [Double]()
-                    sampler.sample(base: base,width: w,height: h,stride: stride*4,hdr: nil,pqExposure: gain,
+                    sampler.sample(base: base,width: w,height: h,stride: stride*4,hdr: nil,pqExposure: gain,sdrBlend: blend,
                                    border: direct,layout: layout,calibration: calibration,whiteMix: nil,into: &a)
                     sampler.sample(base: address,width: w,height: h,stride: w*4,hdr: rgb,
                                    border: shared,layout: layout,calibration: calibration,whiteMix: nil,into: &b)

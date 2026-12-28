@@ -1148,6 +1148,7 @@ public final class WLEDDirectClient: @unchecked Sendable {
         border: DetectedBorder,
         hdr: [SIMD3<Float>]? = nil,
         pqExposure: Double? = nil,
+        sdrBlend: Double = 0,
         captured: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
         let (active, layout, lut, color, output, revision) = paramLock.withLock {
@@ -1160,10 +1161,10 @@ public final class WLEDDirectClient: @unchecked Sendable {
         let precise = !output.spans.isEmpty || color.highPrecision == true || color.cube != nil || pqExposure != nil || hdr != nil || output.channels == 4
         if !output.spans.isEmpty {
             segmentSampler.sample(output, base: baseAddress, width: srcWidth, height: srcHeight, stride: bytesPerRow,
-                hdr: hdr, exposure: pqExposure, border: border, layout: layout, calibration: color, into: &sampleFloat)
+                hdr: hdr, exposure: pqExposure, sdrBlend: sdrBlend, border: border, layout: layout, calibration: color, into: &sampleFloat)
         } else if precise {
             sampler.sample(base: baseAddress, width: srcWidth, height: srcHeight, stride: bytesPerRow,
-                           hdr: hdr, pqExposure: pqExposure, border: border, layout: layout, calibration: color,
+                           hdr: hdr, pqExposure: pqExposure, sdrBlend: sdrBlend, border: border, layout: layout, calibration: color,
                            whiteMix: output.whiteMix, whiteGain: output.whiteGain, into: &sampleFloat)
         } else {
             WLEDDDPProtocol.sampleEdgeLEDsBGRA(

@@ -72,6 +72,7 @@ private final class SharedStreamGroup: @unchecked Sendable {
     var wledRunners: [WLEDDirectClient] = []
     var hyperionRunners: [HyperionFlatBufferClient] = []
     var needsFullRGB: Bool = false
+    var shareMappedHDR = false
 
     private var lastResolutionWidth: Int = 0
     private var lastResolutionHeight: Int = 0
@@ -1273,6 +1274,12 @@ public final class AppController: ObservableObject {
             }
             if let wledClient = runner.wledClient {
                 group.wledRunners.append(wledClient)
+                // Several segments may read the same pixels (including the entire screen).
+                // Keep the shared conversion in automatic mode for those configurations.
+                if inst.capture.dynamicRange == .automatic, let route = wledLeases[inst.id]?.route,
+                   route.spans.count(where: { $0.profile.region != .solid }) > 1 {
+                    group.shareMappedHDR = true
+                }
             }
             if let flatBufferClient = runner.flatBufferClient {
                 group.hyperionRunners.append(flatBufferClient)
@@ -1669,7 +1676,7 @@ public final class AppController: ObservableObject {
         let processor = group.imageProcessor
         let cfg = group.captureConfig
 
-        func distribute(_ address: UnsafeRawPointer, _ stride: Int, exposure: Double? = nil) {
+        func distribute(_ address: UnsafeRawPointer, _ stride: Int, exposure: Double? = nil, sdrBlend: Double = 0) {
             let border: DetectedBorder
             if group.needsFullRGB {
                 guard let frame = processor.processBGRA(baseAddress: address, srcWidth: width, srcHeight: height,
@@ -1680,21 +1687,21 @@ public final class AppController: ObservableObject {
                 }
             } else {
                 border = processor.detectActiveBorder(baseAddress: address, width: width, height: height,
-                                                      bytesPerRow: stride, config: cfg, pqExposure: exposure)
+                                                      bytesPerRow: stride, config: cfg, pqExposure: exposure, sdrBlend: sdrBlend)
             }
             counters.capture(memberIDs, border: border, resolution: group.resolutionString(
                 width: width, height: height, hdr: hdr && (cfg.dynamicRange != .automatic || processor.detectedHDR)))
             for client in group.wledRunners {
                 client.submitLockedBGRABuffer(baseAddress: address, srcWidth: width, srcHeight: height,
                     bytesPerRow: stride, border: border, hdr: hdr && exposure == nil ? processor.hdrFloat : nil,
-                    pqExposure: exposure, captured: captured)
+                    pqExposure: exposure, sdrBlend: sdrBlend, captured: captured)
             }
         }
-        if hdr && cfg.dynamicRange != .automatic && !group.needsFullRGB && group.wledRunners.count == 1 {
+        if hdr && !group.needsFullRGB && !group.shareMappedHDR && group.wledRunners.count == 1 {
             // Map only the samples read by the border scanner and LED edge rectangles.
-            let gain = processor.pqExposure(base: base, width: width, height: height, stride: rowBytes,
-                                             adaptive: cfg.adaptiveHDR == true)
-            distribute(base, rowBytes, exposure: gain)
+            let mapping = processor.pqMapping(base: base, width: width, height: height, stride: rowBytes,
+                                               adaptive: cfg.adaptiveHDR == true, automatic: cfg.dynamicRange == .automatic)
+            distribute(base, rowBytes, exposure: mapping.exposure, sdrBlend: mapping.blend)
         } else if hdr {
             guard processor.prepareHDR(base: base, width: width, height: height, stride: rowBytes,
                     adaptive: cfg.adaptiveHDR == true, automatic: cfg.dynamicRange == .automatic, keepFloat: !group.wledRunners.isEmpty) else { return }
