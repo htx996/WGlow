@@ -120,8 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "需要“屏幕录制”权限"
-        alert.informativeText = "WGlow 需要屏幕录制权限才能实时采集画面颜色并同步到 WLED 灯带。点击“前往系统设置”后，请在列表中允许 WGlow 并重新启动应用。"
+        alert.messageText = "需要屏幕录制权限"
+        alert.informativeText = "WGlow 读取屏幕颜色，让灯光与画面实时同步。\n\n请在系统设置中开启权限。如有提示，请重新打开 WGlow。"
         alert.addButton(withTitle: "前往系统设置")
         alert.addButton(withTitle: "稍后")
 

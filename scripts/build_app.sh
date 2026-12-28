@@ -90,9 +90,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.28</string>
+    <string>0.1.29</string>
     <key>CFBundleVersion</key>
-    <string>29</string>
+    <string>30</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -100,9 +100,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>WGlow 需要屏幕录制权限以实时采集画面颜色并同步到氛围灯。</string>
+    <string>WGlow 读取屏幕颜色，让灯光与画面实时同步。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>WGlow 需要本地网络权限以连接局域网内的 WLED 控制器或 Hyperion.ng 服务。</string>
+    <string>WGlow 需要访问本地网络，以发现并连接灯光控制器或同步服务器。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_wled._tcp</string>
