@@ -40,7 +40,7 @@ trap cleanup_installer EXIT
 echo "==> Preparing DMG staging directory..."
 mkdir -p "$DMG_STAGING/.background"
 ditto "$APP_BUNDLE" "$DMG_STAGING/$APP_NAME.app"
-swift "$ROOT_DIR/scripts/generate_dmg_bg.swift" "$DMG_STAGING/.background/background.png" "$VERSION"
+swift "$ROOT_DIR/scripts/generate_dmg_bg.swift" "$DMG_STAGING/.background/background.png"
 ln -s /Applications "$DMG_STAGING/Applications"
 
 echo "==> Creating temporary read-write DMG..."
