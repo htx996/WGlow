@@ -72,7 +72,7 @@ struct HealthLog {
         records.append("\(Int(Date().timeIntervalSince1970)) #\(n) \(event.rawValue) \(value)")
     }
     var report: String {
-        "WGlow 0.1.33\nunix-time device event value\n" + records.joined(separator: "\n") + "\n"
+        "WGlow \(AppRelease.version ?? "dev")\nunix-time device event value\n" + records.joined(separator: "\n") + "\n"
     }
 }
 

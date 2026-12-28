@@ -17,7 +17,11 @@ private struct SettingsFormHeight: ViewModifier {
         } else {
             // macOS 14 has no scroll geometry callback. Keep longer forms scrollable.
             content.onChange(of: tab, initial: true) { _, page in
-                report(page == 4 ? WindowLayout.generalHeight - 52 : WindowLayout.settingsHeightLimit)
+                switch page {
+                case 4: report(WindowLayout.generalHeight - 52)
+                case 5: report(360)
+                default: report(WindowLayout.settingsHeightLimit)
+                }
             }
         }
     }
@@ -65,7 +69,11 @@ struct SettingsView: View {
         let icon: String
     }
 
-    private func tabs(for kind: OutputBackendKind) -> [TabItem] {
+    private func tabs(for kind: OutputBackendKind?) -> [TabItem] {
+        let about = TabItem(id: 5, title: "关于", icon: "info.circle")
+        guard let kind else {
+            return [TabItem(id: 0, title: "欢迎", icon: "hand.wave"), about]
+        }
         var tabs = [
             TabItem(id: 4, title: "通用", icon: "gearshape"),
             TabItem(id: 0, title: "设备", icon: "network")
@@ -75,71 +83,71 @@ struct SettingsView: View {
             tabs.append(TabItem(id: 2, title: "色彩", icon: "paintpalette"))
         }
         tabs.append(TabItem(id: 3, title: "屏幕", icon: "display"))
+        tabs.append(about)
         return tabs
     }
 
     var body: some View {
-        Group {
-            if let idx = controller.selectedInstanceIndex {
-                let kind = controller.config.instances[idx].backendKind
-                let availableTabs = tabs(for: kind)
-                let activeTab = availableTabs.contains(where: { $0.id == controller.selectedSettingsTab })
-                    ? controller.selectedSettingsTab
-                    : 0
+        let availableTabs = tabs(for: controller.selectedInstance?.backendKind)
+        let activeTab = availableTabs.contains(where: { $0.id == controller.selectedSettingsTab })
+            ? controller.selectedSettingsTab
+            : 0
 
-                VStack(spacing: 0) {
-                    // Replace the form once. Fading both grouped forms during a window
-                    // resize forces AppKit to lay out every row on every animation frame.
-                    Group {
-                        switch activeTab {
-                        case 1: layoutTab(index: idx)
-                        case 2: colorAndSmoothingTab(index: idx)
-                        case 3: captureTab(index: idx)
-                        case 4: generalTab
-                        default: connectionTab(index: idx)
-                        }
+        VStack(spacing: 0) {
+            // Replace the form once. Fading both grouped forms during a window
+            // resize forces AppKit to lay out every row on every animation frame.
+            Group {
+                if activeTab == 5 {
+                    AboutView()
+                } else if let idx = controller.selectedInstanceIndex {
+                    switch activeTab {
+                    case 1: layoutTab(index: idx)
+                    case 2: colorAndSmoothingTab(index: idx)
+                    case 3: captureTab(index: idx)
+                    case 4: generalTab
+                    default: connectionTab(index: idx)
                     }
-                    .modifier(SettingsFormHeight(tab: activeTab) { height in
-                        let selected = controller.selectedSettingsTab
-                        guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
-                        size.update(form: height, report: onContentHeight)
-                    })
-                    .animation(nil, value: activeTab)
-                    .id(controller.config.instances[idx].id)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    VStack(spacing: 0) {
-                        if !controller.config.needsSetup || activeTab != 0 {
-                            settingsFooter(tab: activeTab)
-                        }
+                } else {
+                    welcomeForm
+                }
+            }
+            .modifier(SettingsFormHeight(tab: activeTab) { height in
+                let selected = controller.selectedSettingsTab
+                guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
+                size.update(form: height, report: onContentHeight)
+            })
+            .animation(nil, value: activeTab)
+            .id(controller.selectedInstance?.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                if activeTab != 5 && (!controller.config.needsSetup || activeTab != 0) {
+                    settingsFooter(tab: activeTab)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                size.update(footer: height, report: onContentHeight)
+            }
+        }
+        .onDisappear { size.reset() }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("设置分类", selection: Binding(
+                    get: { activeTab },
+                    set: { next in
+                        guard next != activeTab else { return }
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        controller.selectedSettingsTab = next
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        size.update(footer: height, report: onContentHeight)
+                )) {
+                    ForEach(availableTabs) { item in
+                        Label(item.title, systemImage: item.icon).tag(item.id)
                     }
                 }
-                .onDisappear { size.reset() }
-                .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        Picker("设置分类", selection: Binding(
-                            get: { activeTab },
-                            set: { next in
-                                guard next != activeTab else { return }
-                                NSApp.keyWindow?.makeFirstResponder(nil)
-                                controller.selectedSettingsTab = next
-                            }
-                        )) {
-                            ForEach(availableTabs) { item in
-                                Label(item.title, systemImage: item.icon).tag(item.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .labelStyle(.titleAndIcon)
-                        .pickerStyle(.segmented)
-                        .fixedSize()
-                    }
-                }
-            } else {
-                welcomeForm
+                .labelsHidden()
+                .labelStyle(.titleAndIcon)
+                .pickerStyle(.segmented)
+                .fixedSize()
             }
         }
         .environment(\.windowMotion, !reduceMotion)
@@ -593,6 +601,9 @@ struct SettingsView: View {
     private func presentExportConfigPanel() {
         let panel = NSSavePanel()
         panel.title = "导出 WGlow 配置"
+        if controller.config.instances.contains(where: { !$0.hyperion.authToken.isEmpty }) {
+            panel.message = "配置文件包含明文访问令牌，请妥善保管，勿公开分享。"
+        }
         panel.nameFieldStringValue = "WGlow-config.json"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
