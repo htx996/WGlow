@@ -286,7 +286,10 @@ public final class ImageProcessor: @unchecked Sendable {
             let x = width / 8, y = height / 8
             let horizontal = black(x, 0) && black(x, height-1)
             let vertical = black(0, y) && black(width-1, y)
-            guard horizontal || vertical else { return .zero }
+            // A title or transport button can cover the outer probe itself.
+            let inset = height / 11
+            guard horizontal || vertical || (black(width/2, inset) && black(width/2, height-1-inset))
+                else { return .zero }
             if darkHold {
                 let mid = height / 2
                 guard !black(width/2, mid) || !black(width/4, mid) || !black(3*width/4, mid)
@@ -312,10 +315,11 @@ public final class ImageProcessor: @unchecked Sendable {
         let blurRemove = max(0, config.blurRemoveCnt)
         let edgeSkip = min(1, max(0, blurRemove))
 
-        func isBlackSpan(fixed: Int, start: Int, end: Int, step: Int, horizontal: Bool) -> Bool {
+        func isBlackSpan(fixed: Int, start: Int, end: Int, step: Int, horizontal: Bool,
+                         allowed: Int? = nil) -> Bool {
             guard end > start else { return false }
             let samples = max(1, (end - start + step - 1) / step)
-            let maxAllowed = max(0, samples / 30)
+            let maxAllowed = allowed ?? (samples / 30)
             var nonBlack = 0
             var pos = start
             while pos < end {
@@ -355,8 +359,58 @@ public final class ImageProcessor: @unchecked Sendable {
             return .unknown
         }
 
-        // 字幕/角标容错：当对称边已清晰识别出电影黑边时，若对边仅中间被字幕挡住但两侧翼部仍为纯黑，则自动对称补齐
         let minSymV = max(3, height / 25)
+        // Player chrome can break BOTH outer scans. Look for a common clean
+        // gap behind the controls, then require sustained picture on both sides.
+        // Never skip a solid strip of picture just because a darker row follows.
+        let firstHit = min(top, bottom)
+        if height >= 45, firstHit < min(maxV, height / 10) {
+            let gap = max(2, (height + 20) / 40)
+            let maxLine = max(1, height / 90)
+            var cleanRows = 0
+            var wideRows = 0
+            let probeStep = max(1, width / 12)
+            let halfRow = ((xEnd - xStart + probeStep - 1) / probeStep) / 2
+            func wide(_ y: Int) -> Bool {
+                !isBlackSpan(fixed: y, start: xStart, end: xEnd, step: probeStep,
+                             horizontal: true, allowed: halfRow)
+            }
+            for d in firstHit..<maxV {
+                let opposite = height - 1 - d
+                let upperBlack = d < top || isBlackRow(d)
+                let lowerBlack = d < bottom || isBlackRow(opposite)
+                if upperBlack && lowerBlack {
+                    wideRows = 0
+                    cleanRows += 1
+                    if d + 1 == maxV && cleanRows >= gap { return .unknown }
+                    continue
+                }
+                if cleanRows >= gap && d >= minSymV && d + 1 < maxV {
+                    // Allow a one-row difference from scaling, then check the next
+                    // row too. An ambiguous dark shot must not confirm the toolbar.
+                    if !isBlackRow(d + 1) && !isBlackRow(opposite - 1)
+                        && (!upperBlack || !isBlackRow(d + 2))
+                        && (!lowerBlack || !isBlackRow(opposite - 2)) {
+                        top = upperBlack ? d + 1 : d
+                        bottom = lowerBlack ? d + 1 : d
+                        break
+                    }
+                    if d >= height / 9 { return .unknown }
+                }
+                cleanRows = 0
+                if d >= height / 9 { break }
+                // Sparse titles and button clusters are fine. A wide line is
+                // allowed only at seek-bar thickness, scaled to capture size.
+                if (!upperBlack && wide(d)) || (!lowerBlack && wide(opposite)) {
+                    wideRows += 1
+                    if wideRows > maxLine { break }
+                } else {
+                    wideRows = 0
+                }
+            }
+        }
+
+        // 字幕/角标容错：当对称边已清晰识别出电影黑边时，若对边仅中间被字幕挡住但两侧翼部仍为纯黑，则自动对称补齐
         let wingW = max(2, Int((Double(width) * 0.16).rounded()))
         func hasBlackRowWings(_ y: Int) -> Bool {
             let lEnd = min(width, xStart + wingW)
