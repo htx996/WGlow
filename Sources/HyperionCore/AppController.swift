@@ -1110,7 +1110,8 @@ public final class AppController: ObservableObject {
         // ScreenCaptureKit enumeration can be empty, and numeric IDs can change.
         let snapshot = try? await ScreenCaptureManager.Snapshot()
         guard lifecycleGeneration == generation else { return }
-        displays = snapshot?.displays ?? []
+        let availableDisplays = snapshot?.displays ?? []
+        if displays != availableDisplays { displays = availableDisplays }
         let plan = CaptureDisplayPlan(instances: config.instances, displays: displays)
         let missing = plan.missing.intersection(enabledInstances.map(\.id))
         guard let snapshot, missing.count < enabledInstances.count else {
@@ -2132,7 +2133,7 @@ public final class AppController: ObservableObject {
         refreshCapturePermission()
         guard hasPermission else { return }
         let available = (try? await ScreenCaptureManager.listDisplays()) ?? []
-        if hasPermission { displays = available }
+        if hasPermission && displays != available { displays = available }
     }
 
     public func requestPermissionAndOpenSettings() {

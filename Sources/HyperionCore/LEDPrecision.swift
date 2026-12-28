@@ -76,7 +76,83 @@ public struct CubeLUT: Codable, Equatable, Sendable {
     }
 }
 
+/// Per-output, capture-queue only. Compare every packed pixel, including the
+/// last row of a region. Never use a hash, a time threshold or a sampled probe
+/// to decide that a light can reuse its previous uncalibrated mean.
+private struct PQRegionCache {
+    struct Key: Equatable {
+        let width, height, depthX, depthY: Int
+        let exposure, blend: Double
+        let mode: ColorSamplingMode
+    }
+
+    private var previous: Key?
+    private var pixels = [UInt8]()
+    private var means = [SIMD3<Float>]()
+    private var offset = 0
+    private var ready = false
+    private var matches = 0
+    private var bypass = 0
+
+    mutating func begin(_ key: Key?, count: Int) -> Bool {
+        // Avoid copying moving video when exposure is changing or no regions
+        // matched. Bypassing the cache always runs the full original sampler.
+        if bypass > 0 {
+            bypass -= 1
+            return false
+        }
+        guard let key, key == previous else {
+            previous = key
+            ready = false
+            return false
+        }
+        let bytes = 8 * (key.width * key.depthY + key.height * key.depthX)
+        if pixels.count != bytes { pixels = .init(repeating: 0, count: bytes) }
+        if means.count != count { means = .init(repeating: .zero, count: count) }
+        offset = 0
+        matches = 0
+        return true
+    }
+
+    mutating func lookup(_ index: Int, source: UnsafeRawPointer, stride: Int,
+                         rowBytes: Int, rows: Int) -> SIMD3<Float>? {
+        let start = offset
+        offset += rowBytes * rows
+        precondition(offset <= pixels.count)
+        let valid = ready
+        let hit = pixels.withUnsafeMutableBytes { storage -> Bool in
+            let saved = storage.baseAddress! + start
+            var row = 0
+            if valid {
+                while row < rows && memcmp(saved + row * rowBytes, source + row * stride, rowBytes) == 0 {
+                    row += 1
+                }
+                if row == rows { return true }
+            }
+            while row < rows {
+                memcpy(saved + row * rowBytes, source + row * stride, rowBytes)
+                row += 1
+            }
+            return false
+        }
+        if hit { matches += 1 }
+        return hit ? means[index] : nil
+    }
+
+    mutating func store(_ mean: SIMD3<Float>, at index: Int) { means[index] = mean }
+    mutating func finish() {
+        if ready && matches == 0 {
+            // Retry after six fully sampled frames of motion. No frames are dropped.
+            bypass = 6
+            ready = false
+        } else {
+            ready = true
+        }
+    }
+}
+
 struct LEDPrecisionSampler {
+    private var cache = PQRegionCache()
     private var previous: WLEDLayoutConfig?
     private var positions: [WLEDDDPProtocol.LEDPosition] = []
     private var active: [Int] = []
@@ -109,6 +185,7 @@ struct LEDPrecisionSampler {
             return
         }
         if previous != layout {
+            cache = PQRegionCache()
             positions = WLEDDDPProtocol.orderedLEDPositions(layout: layout)
             active = WLEDDDPProtocol.activePhysicalIndices(layout: layout)
             previous = layout
@@ -127,37 +204,52 @@ struct LEDPrecisionSampler {
         let mode = c.samplingMode ?? .mean
         let bytes = base.assumingMemoryBound(to: UInt8.self)
         var mapper = HDRToneMapper.PixelMapper(exposure: pqExposure ?? 1, sdrBlend: sdrBlend)
-        for i in 0..<min(active.count, positions.count) {
+        let regions = min(active.count, positions.count)
+        // At most one strip per edge. Oversubscribed edges may repeat pixels;
+        // use the uncached path for them and for independently routed segments.
+        let eligible = region == nil && pqExposure != nil && w <= 640 && h <= 360
+            && max(layout.topCount, layout.bottomCount) <= w
+            && max(layout.leftCount, layout.rightCount) <= h
+        let reuse = cache.begin(eligible ? .init(width: w, height: h, depthX: dw, depthY: dh,
+            exposure: pqExposure ?? 1, blend: sdrBlend, mode: mode) : nil, count: regions)
+        for i in 0..<regions {
             let p = positions[i], idx = p.indexInEdge, n = p.edgeCount
             let horizontal = p.edge == .top || p.edge == .bottom
             let x = horizontal ? idx*w/n : (p.edge == .left ? 0 : w-dw)
             let y = horizontal ? (p.edge == .top ? 0 : h-dh) : idx*h/n
             let ex = horizontal ? max(x+1, (idx+1)*w/n) : x+dw
             let ey = horizontal ? y+dh : max(y+1, (idx+1)*h/n)
-            var sum = SIMD3<Float>.zero
-            for row in y..<ey {
-                let start = (oy+row)*stride + ox*4
-                for col in x..<ex {
-                    let k = start + col*4
-                    var v: SIMD3<Float>
-                    if pqExposure != nil {
-                        let word = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: k, as: UInt32.self))
-                        v = mapper.map(word)
-                        if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
-                    } else if let hdr {
-                        v = hdr[(oy+row)*width + ox+col]
-                        if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
-                    } else if mode == .linearLight {
-                        v = SIMD3(Self.linear[Int(bytes[k+2])],Self.linear[Int(bytes[k+1])],Self.linear[Int(bytes[k])])
-                    } else {
-                        v = SIMD3(Float(bytes[k+2]),Float(bytes[k+1]),Float(bytes[k])) / 255
+            var mean: SIMD3<Float>
+            if reuse, let cached = cache.lookup(i, source: base + (oy+y)*stride + (ox+x)*4,
+                                                 stride: stride, rowBytes: (ex-x)*4, rows: ey-y) {
+                mean = cached
+            } else {
+                var sum = SIMD3<Float>.zero
+                for row in y..<ey {
+                    let start = (oy+row)*stride + ox*4
+                    for col in x..<ex {
+                        let k = start + col*4
+                        var v: SIMD3<Float>
+                        if pqExposure != nil {
+                            let word = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: k, as: UInt32.self))
+                            v = mapper.map(word)
+                            if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
+                        } else if let hdr {
+                            v = hdr[(oy+row)*width + ox+col]
+                            if mode == .linearLight { v = SIMD3(Self.decode(v.x),Self.decode(v.y),Self.decode(v.z)) }
+                        } else if mode == .linearLight {
+                            v = SIMD3(Self.linear[Int(bytes[k+2])],Self.linear[Int(bytes[k+1])],Self.linear[Int(bytes[k])])
+                        } else {
+                            v = SIMD3(Float(bytes[k+2]),Float(bytes[k+1]),Float(bytes[k])) / 255
+                        }
+                        sum += mode == .meanSquared ? v*v : v
                     }
-                    sum += mode == .meanSquared ? v*v : v
                 }
+                mean = sum / Float((ey-y)*(ex-x))
+                if mode == .meanSquared { mean = mean.squareRoot() }
+                if mode == .linearLight { mean = SIMD3(Self.encode(mean.x),Self.encode(mean.y),Self.encode(mean.z)) }
+                if reuse { cache.store(mean, at: i) }
             }
-            var mean = sum / Float((ey-y)*(ex-x))
-            if mode == .meanSquared { mean = mean.squareRoot() }
-            if mode == .linearLight { mean = SIMD3(Self.encode(mean.x),Self.encode(mean.y),Self.encode(mean.z)) }
             let rgb = Self.calibrate(mean, c)
             let j = active[i]*channels
             let white = Double(min(rgb.x, rgb.y, rgb.z)) * (whiteMix ?? 0)
@@ -166,6 +258,7 @@ struct LEDPrecisionSampler {
             out[j+2] = Double(rgb.z) - white
             if channels == 4 { out[j+3] = min(255, white * whiteGain) }
         }
+        if reuse { cache.finish() }
     }
 }
 

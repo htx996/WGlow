@@ -5,19 +5,19 @@ import HyperionCore
 
 private struct SettingsFormHeight: ViewModifier {
     let tab: Int
-    @Binding var height: CGFloat
+    let report: (CGFloat) -> Void
 
     @ViewBuilder func body(content: Content) -> some View {
         if #available(macOS 15, *) {
             content.onScrollGeometryChange(for: CGFloat.self) { geometry in
                 ceil(geometry.contentSize.height)
             } action: { _, value in
-                if value > 0 { height = value }
+                if value > 0 { report(value) }
             }
         } else {
             // macOS 14 has no scroll geometry callback. Keep longer forms scrollable.
             content.onChange(of: tab, initial: true) { _, page in
-                height = page == 4 ? WindowLayout.generalHeight - 52 : WindowLayout.settingsHeightLimit
+                report(page == 4 ? WindowLayout.generalHeight - 52 : WindowLayout.settingsHeightLimit)
             }
         }
     }
@@ -29,9 +29,32 @@ struct SettingsView: View {
     var onDiagnostics: () -> Void = {}
     var onEffects: (UUID) -> Void = { _ in }
     var onContentHeight: (CGFloat) -> Void = { _ in }
-    private final class PageSize: ObservableObject {
-        @Published var form: CGFloat = 0
-        @Published var footer: CGFloat = 0
+    // Geometry is an input to AppKit, not to the form. Publishing intermediate
+    // measurements would rebuild all controls during a tab or disclosure change.
+    @MainActor private final class PageSize: ObservableObject {
+        private var form: CGFloat = 0
+        private var footer: CGFloat = 0
+        private var pending: Task<Void, Never>?
+
+        func update(form: CGFloat? = nil, footer: CGFloat? = nil, report: @escaping (CGFloat) -> Void) {
+            let previous = self.form + self.footer
+            if let form { self.form = form }
+            if let footer { self.footer = footer }
+            let total = self.form + self.footer
+            guard self.form > 0, total != previous else { return }
+            pending?.cancel()
+            pending = Task {
+                // Wait for grouped forms and outgoing tab transitions to settle.
+                do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+                report(total)
+            }
+        }
+
+        func reset() {
+            pending?.cancel()
+            form = 0
+            footer = 0
+        }
     }
     @StateObject private var size = PageSize()
 
@@ -74,7 +97,11 @@ struct SettingsView: View {
                             default: connectionTab(index: idx)
                             }
                         }
-                        .modifier(SettingsFormHeight(tab: activeTab, height: $size.form))
+                        .modifier(SettingsFormHeight(tab: activeTab) { height in
+                            let selected = controller.selectedSettingsTab
+                            guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
+                            size.update(form: height, report: onContentHeight)
+                        })
                         .transition(.opacity)
                     }
                     .feedback(for: activeTab)
@@ -86,14 +113,11 @@ struct SettingsView: View {
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { size.footer = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        size.update(footer: height, report: onContentHeight)
+                    }
                 }
-                .task(id: size.form + size.footer) {
-                    guard size.form > 0 else { return }
-                    // Grouped forms refine their row estimates over several layout passes.
-                    do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
-                    onContentHeight(size.form + size.footer)
-                }
+                .onDisappear { size.reset() }
                 .toolbar {
                     ToolbarItem(placement: .principal) {
                         Picker("设置分类", selection: Binding(

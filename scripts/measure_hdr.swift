@@ -22,7 +22,7 @@ private func cpuMicroseconds() -> Double {
         var cfg = CaptureConfig()
         cfg.blackBorder.enabled = true
         var target = [Double]()
-        for pattern in ["blocks", "detail", "bars"] {
+        for pattern in ["blocks", "detail", "bars", "static", "partial", "motion"] {
             var data = [[UInt32]]()
             for frame in 0..<12 {
                 var p = [UInt32]()
@@ -30,9 +30,11 @@ private func cpuMicroseconds() -> Double {
                     for x in 0..<width {
                         var u: UInt32 = 0
                         let code = pattern == "blocks" ? x / 20 + y / 12 : x * 13 + y * 29
-                        let r = 210 + (code * 13 + frame * 11) % 500
-                        let g = 260 + (code * 17 + frame * 15) % 380
-                        let b = 270 + (code * 3 + frame * 20) % 220
+                        let unchanged = pattern == "static" || (pattern == "partial" && (x >= 30 || y >= 24))
+                        let tick = unchanged ? 0 : frame
+                        let r = 210 + (code * 13 + tick * 11) % 500
+                        let g = 260 + (code * 17 + tick * 15) % 380
+                        let b = 270 + (code * 3 + tick * 20) % 220
                         if pattern != "bars" || (y >= 22 && y < height - 22) {
                             u = UInt32(r << 20) | UInt32(g << 10) | UInt32(b)
                         }
@@ -52,8 +54,9 @@ private func cpuMicroseconds() -> Double {
                 // Mix each floating-point channel into the digest in physical LED order.
                 func run(_ n: Int) {
                     for j in 0..<n {
-                        let gain = 0.88 + Double(j % 8) * 0.01
-                        let blend = automatic ? Double(j % 11) / 10 : 0
+                        let steady = pattern == "static" || pattern == "partial" || pattern == "motion"
+                        let gain = steady ? 0.91 : 0.88 + Double(j % 8) * 0.01
+                        let blend = automatic ? (steady ? 0.34 : Double(j % 11) / 10) : 0
                         data[j % data.count].withUnsafeBytes { buf in
                             let ptr = buf.baseAddress!
                             #if OLD
