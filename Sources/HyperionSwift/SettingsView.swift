@@ -355,74 +355,114 @@ struct SettingsView: View {
 
     // MARK: - Devices
 
+    private func deviceRow(_ inst: LEDInstanceConfig, isSelected: Bool) -> some View {
+        let canDelete = controller.config.instances.count > 1
+        let rt = controller.state(for: inst.id)
+        return HStack(spacing: 8) {
+            Toggle("让\(inst.name)参与同步", isOn: Binding(
+                get: { controller.config.instances.first(where: { $0.id == inst.id })?.isEnabled ?? false },
+                set: { val in controller.setInstanceEnabled(id: inst.id, enabled: val) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .help("让\(inst.name)参与同步")
+
+            Button {
+                if !isSelected {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    controller.config.selectedInstanceID = inst.id
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: inst.backendKind == .wled ? "light.strip.2" : "server.rack")
+                        .foregroundStyle(inst.isEnabled ? instanceStatusColor(rt.status) : .secondary)
+                        .frame(width: 18)
+                        .help(inst.isEnabled ? rt.status.label : "已停用")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(inst.name)
+                            .font(.body.weight(isSelected ? .semibold : .regular))
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(inst.name)
+                        if canDelete {
+                            let host = inst.backendKind == .wled ? inst.wled.host : inst.hyperion.host
+                            Text("\(inst.backendKind.shortName) · \(host)")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                                .help(host)
+                        }
+                    }
+                    .frame(minWidth: canDelete ? 80 : nil, alignment: .leading)
+                    if isSelected && canDelete {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.tint)
+                            .help("当前编辑的设备")
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+            Button("重命名", systemImage: "pencil") {
+                controller.beginRenameInstance(inst)
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .accessibilityLabel("重命名设备 \(inst.name)")
+            .help("重命名设备")
+
+            if canDelete {
+                RemoveDeviceButton(controller: controller, device: inst)
+            }
+
+            Spacer(minLength: 0)
+            if inst.backendKind == .wled, let info = rt.wledInfo {
+                stripControls(inst, info: info)
+            }
+        }
+        .padding(.vertical, 3)
+        .transition(.opacity)
+    }
+
+    private func stripControls(_ inst: LEDInstanceConfig, info: WLEDDeviceInfo) -> some View {
+        HStack(spacing: 10) {
+            if controller.canResumeSync(for: inst.id) {
+                Button {
+                    Task { await controller.resumeLiveStream(id: inst.id) }
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Text("恢复同步")
+                        Image(systemName: "display")
+                    }
+                }
+                .controlSize(.small)
+                .help("恢复屏幕同步")
+                .accessibilityLabel("恢复\(inst.name)的屏幕同步")
+            }
+            HardwareBrightness(controller: controller, device: inst, brightness: info.brightness)
+                .frame(minWidth: 150, idealWidth: 196, maxWidth: 196)
+            Button("特效…", systemImage: "sparkles") { onEffects(inst.id) }
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel("\(inst.name)的特效")
+            HStack(spacing: 6) {
+                Image(systemName: "power").foregroundStyle(.secondary).accessibilityHidden(true)
+                DevicePowerSwitch(controller: controller, device: inst, isOn: info.isOn)
+                    .labelsHidden()
+                    .fixedSize()
+            }
+        }
+    }
+
     private func connectionTab(index: Int) -> some View {
         let selectedInst = controller.config.instances[index]
         let selectedID = selectedInst.id
-        let canDelete = controller.config.instances.count > 1
 
         return Form {
             if controller.config.needsSetup { firstSyncSection(selectedInst) }
             Section("我的设备") {
                 ForEach(controller.config.instances) { inst in
-                    let isSelected = inst.id == selectedID
-                    let rt = controller.state(for: inst.id)
-                    HStack(spacing: 10) {
-                        Toggle("启用 \(inst.name)", isOn: Binding(
-                            get: { controller.config.instances.first(where: { $0.id == inst.id })?.isEnabled ?? false },
-                            set: { val in controller.setInstanceEnabled(id: inst.id, enabled: val) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.checkbox)
-                        .help("让\(inst.name)参与同步")
-
-                        Button {
-                            if !isSelected {
-                                NSApp.keyWindow?.makeFirstResponder(nil)
-                                controller.config.selectedInstanceID = inst.id
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: inst.backendKind == .wled ? "light.strip.2" : "server.rack")
-                                    .foregroundStyle(inst.isEnabled ? instanceStatusColor(rt.status) : .secondary)
-                                    .frame(width: 18)
-                                    .help(inst.isEnabled ? rt.status.label : "已停用")
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(inst.name)
-                                        .font(.body.weight(isSelected ? .semibold : .regular))
-                                        .lineLimit(1).truncationMode(.middle)
-                                        .help(inst.name)
-                                    if canDelete {
-                                        let host = inst.backendKind == .wled ? inst.wled.host : inst.hyperion.host
-                                        Text("\(inst.backendKind.shortName) · \(host)")
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                                if isSelected && canDelete {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.tint)
-                                        .help("当前编辑的设备")
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-                        Button("重命名", systemImage: "pencil") {
-                            controller.beginRenameInstance(inst)
-                        }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("重命名设备 \(inst.name)")
-                        .help("重命名设备")
-
-                        if canDelete {
-                            RemoveDeviceButton(controller: controller, device: inst)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                    .transition(.opacity)
+                    deviceRow(inst, isSelected: inst.id == selectedID)
                 }
                 .feedback(for: controller.config.instances.map(\.id))
 
@@ -1287,25 +1327,6 @@ struct SettingsView: View {
             }
 
             if inst.backendKind == .wled {
-                if let info = st.wledInfo {
-                    Section {
-                        HStack {
-                            Label("灯带电源", systemImage: "power")
-                            DevicePowerSwitch(controller: controller, device: inst, isOn: info.isOn)
-                                .labelsHidden().fixedSize()
-                            Spacer()
-                            if controller.canResumeSync(for: inst.id) {
-                                Button("恢复同步", systemImage: "display") {
-                                    Task { await controller.resumeLiveStream(id: inst.id) }
-                                }
-                                .fixedSize()
-                            }
-                            Button("更多特效…", systemImage: "sparkles") { onEffects(inst.id) }
-                                .fixedSize()
-                        }
-                        HardwareBrightness(controller: controller, device: inst, brightness: info.brightness, showTitle: true)
-                    }
-                }
                 outputSection(index: index)
             } else if let info = st.hyperionInfo {
                 Section("Hyperion 组件开关") {

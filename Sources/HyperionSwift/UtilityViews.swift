@@ -70,7 +70,6 @@ struct HardwareBrightness: View {
     let controller: AppController
     let device: LEDInstanceConfig
     let brightness: Int
-    var showTitle = false
 
     private final class Draft: ObservableObject {
         @Published var value: Int?
@@ -83,8 +82,7 @@ struct HardwareBrightness: View {
         let value = draft.value ?? max(1, brightness)
         let percent = max(1, Int((Double(value) * 100 / 255).rounded()))
         HStack(spacing: 8) {
-            if showTitle { Text("硬件亮度") }
-            else { Image(systemName: "sun.max").foregroundStyle(.secondary) }
+            Image(systemName: "sun.max").foregroundStyle(.secondary)
             Slider(value: Binding(get: { Double(value) }, set: {
                 draft.value = Int($0.rounded())
                 if !draft.editing { commit(delay: true) }
@@ -92,6 +90,7 @@ struct HardwareBrightness: View {
                 draft.editing = editing
                 if editing { draft.pending?.cancel() } else { commit(delay: false) }
             })
+            .labelsHidden()
             .accessibilityLabel("\(device.name)硬件亮度")
             .accessibilityValue("\(percent)%")
             Text("\(percent)%")
