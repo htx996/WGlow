@@ -10,11 +10,16 @@ if [[ "${WGLOW_STAGING:-}" == "distribution" ]]; then
 fi
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 ICON_FILE="$ROOT_DIR/Resources/AppIcon_Light.icns"
-MOUNT_DIR="/Volumes/$APP_NAME"
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
     "$ROOT_DIR/scripts/build_app.sh" "$@"
 fi
+
+# Finder resolves the background alias by volume. Create a fresh image below
+# and give each version a distinct name even when older installers are mounted.
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
+VOLUME_NAME="$APP_NAME $VERSION"
+MOUNT_DIR="/Volumes/$VOLUME_NAME"
 
 # Never detach a user's disk or silently substitute a plain installer.
 if [[ -e "$MOUNT_DIR" ]]; then
@@ -22,7 +27,6 @@ if [[ -e "$MOUNT_DIR" ]]; then
     exit 1
 fi
 test -s "$ICON_FILE"
-VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
 DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
 WORK_DIR="$(mktemp -d "$DIST_DIR/installer.XXXXXX")"
 DMG_STAGING="$WORK_DIR/staging"
@@ -45,7 +49,7 @@ ln -s /Applications "$DMG_STAGING/Applications"
 
 echo "==> Creating temporary read-write DMG..."
 hdiutil create \
-    -volname "$APP_NAME" \
+    -volname "$VOLUME_NAME" \
     -srcfolder "$DMG_STAGING" \
     -ov \
     -format UDRW \
@@ -61,7 +65,7 @@ chflags hidden "$MOUNT_DIR/.background" || true
 # Apply custom Finder window layout, background image, and icon positions via AppleScript
 osascript << EOF
 tell application "Finder"
-    tell disk "$APP_NAME"
+    tell disk "$VOLUME_NAME"
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
