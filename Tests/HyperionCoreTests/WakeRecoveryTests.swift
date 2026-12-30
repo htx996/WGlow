@@ -53,6 +53,31 @@ struct WakeRecoveryTests {
         }
     }
 
+    @Test func fastChecksRequireExplicitUnlockAndStableSession() {
+        var gate = paused([.lock(true), .displaySleep(true)])
+        #expect(gate.firstWakeCheckDelay == 650_000_000)
+        gate.observe(.lock(false), input: before)
+        #expect(gate.firstWakeCheckDelay == 0)
+        #expect(!ready(&gate, session: false))
+        #expect(gate.nextWakeCheckDelay(previous: 0, ready: false) == 80_000_000)
+        #expect(!ready(&gate, input: before))
+        #expect(gate.nextWakeCheckDelay(previous: 80_000_000, ready: true) == 250_000_000)
+        #expect(ready(&gate, input: before))
+        gate.observe(.lock(true), input: after)
+        #expect(!ready(&gate))
+        #expect(gate.firstWakeCheckDelay > 0)
+    }
+
+    @Test func displayWakeKeepsDebounceAndBackoff() {
+        var gate = paused([.displaySleep(true)])
+        gate.observe(.displaySleep(false), input: before)
+        #expect(gate.firstWakeCheckDelay == 650_000_000)
+        #expect(!ready(&gate, input: before))
+        #expect(gate.nextWakeCheckDelay(previous: 650_000_000, ready: true) == 1_200_000_000)
+        #expect(gate.nextWakeCheckDelay(previous: 15_000_000_000, ready: false) == 15_000_000_000)
+        #expect(ready(&gate))
+    }
+
     @Test func unstableSessionRestartsConfirmation() {
         var g = paused([.systemSleep(true), .displaySleep(true), .inactiveSession(true)])
         for _ in 0..<10 {

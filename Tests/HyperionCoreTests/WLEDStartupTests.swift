@@ -54,6 +54,50 @@ struct WLEDStartupTests {
         }
     }
 
+    @MainActor @Test func wakeReadRetriesTimeoutOnceBeforeAnyWrite() async throws {
+        var reads = 0
+        var checks = 0
+        _ = try await WLEDJSONClient.prepareRealtimeSnapshot(
+            allowTakeover: false, retryWakeTimeout: true,
+            read: {
+                reads += 1
+                if reads == 1 { throw URLError(.timedOut) }
+                return state(live: false)
+            },
+            clear: { Issue.record("unexpected write") }, wait: {},
+            checkCurrent: { checks += 1 })
+        #expect(reads == 2 && checks == 2)
+    }
+
+    @MainActor @Test func wakeReadStopsOnCancellationOrRepeatedFailure() async throws {
+        for (retry, cancel, failure, expected) in [
+            (true, true, URLError.Code.timedOut, 1), (true, false, .timedOut, 2),
+            (false, false, .timedOut, 1), (true, false, .cannotFindHost, 1)
+        ] {
+            var reads = 0
+            do {
+                _ = try await WLEDJSONClient.prepareRealtimeSnapshot(
+                    allowTakeover: false, retryWakeTimeout: retry,
+                    read: { reads += 1; throw URLError(failure) },
+                    clear: { Issue.record("unexpected write") }, wait: {},
+                    checkCurrent: { if cancel { throw CancellationError() } })
+                Issue.record("unexpected success")
+            } catch is CancellationError { #expect(cancel) }
+            catch let error as URLError { #expect(!cancel && error.code == failure) }
+            #expect(reads == expected)
+        }
+    }
+
+    @MainActor @Test func firstFrameCheckUsesBoundedLocalWait() async throws {
+        for frameAt in [40_000_000, 500_000_000] {
+            var elapsed: UInt64 = 0
+            try await WLEDJSONClient.waitForFirstFrame(
+                sentFrame: { elapsed >= UInt64(frameAt) ? evidence : nil },
+                sleep: { elapsed += $0 })
+            #expect(elapsed == (frameAt == 40_000_000 ? 50_000_000 : 200_000_000))
+        }
+    }
+
     @Test("No locally completed first frame means no HTTP power-on")
     @MainActor
     func noLocalFrame() async throws {

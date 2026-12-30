@@ -54,6 +54,19 @@ struct CapturePowerGate {
     private var unlockedSinceSuspend = false
     private var confirmingWake = false
 
+    // Only explicit unlock can skip the debounce for ordinary display wakes.
+    var firstWakeCheckDelay: UInt64 {
+        unlockedSinceSuspend ? 0 : 650_000_000
+    }
+
+    func nextWakeCheckDelay(previous: UInt64, ready: Bool) -> UInt64 {
+        // Preserve two separate observations before recovering a missed workspace event.
+        if confirmingWake { return unlockedSinceSuspend ? 250_000_000 : 1_200_000_000 }
+        if ready { return 1_200_000_000 }
+        // Loginwindow can announce unlock slightly before the console/display is usable.
+        return min(15_000_000_000, max(80_000_000, previous * 2))
+    }
+
     var allInhibitorsCleared: Bool {
         !locked && !displayAsleep && !systemAsleep && !sessionInactive
     }

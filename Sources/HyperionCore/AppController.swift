@@ -1171,8 +1171,9 @@ public final class AppController: ObservableObject {
                     let reader = explicitlyAuthorized ? wledJSONClient : stateReader
                     let original = try await reader.prepareRealtimeSnapshot(
                         config: inst.wled, allowTakeover: explicitlyAuthorized,
+                        retryWakeTimeout: !incremental && reader === wakeReader,
                         checkCurrent: {
-                            guard self.lifecycleGeneration == generation,
+                            guard self.lifecycleGeneration == generation, self.isReadyToStart,
                                   self.config.instances.contains(where: {
                                       $0.id == inst.id && $0.isEnabled && $0.backendKind == .wled && $0.wled == inst.wled
                                   }) else { throw CancellationError() }
@@ -2215,10 +2216,13 @@ public final class AppController: ObservableObject {
     private func scheduleResumeIfReady() {
         guard !isShuttingDown, powerGate.pendingResume, config.powerPolicy.resumeAfterWake,
               !powerGate.locked, resumeTask == nil else { return }
+        let initialDelay = powerGate.firstWakeCheckDelay
         resumeTask = Task { @MainActor [weak self] in
-            var delay: UInt64 = 650_000_000
+            var delay = initialDelay
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                if delay > 0 {
+                    do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                }
                 guard let self, !Task.isCancelled, !self.isShuttingDown,
                       self.powerGate.pendingResume, self.config.powerPolicy.resumeAfterWake else { return }
                 let session = Self.currentSession()
@@ -2234,7 +2238,7 @@ public final class AppController: ObservableObject {
                     return
                 }
                 // Back off during sleep. A new notification resets the wait immediately.
-                delay = ready && awake ? 1_200_000_000 : min(15_000_000_000, delay * 2)
+                delay = self.powerGate.nextWakeCheckDelay(previous: delay, ready: ready && awake)
             }
         }
     }

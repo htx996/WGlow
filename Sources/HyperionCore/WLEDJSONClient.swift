@@ -266,12 +266,22 @@ public final class WLEDJSONClient: @unchecked Sendable {
     @MainActor
     static func prepareRealtimeSnapshot(
         allowTakeover: Bool,
+        retryWakeTimeout: Bool = false,
         read: () async throws -> WLEDRealtimeState,
         clear: () async throws -> Void,
         wait: () async throws -> Void,
         checkCurrent: () throws -> Void
     ) async throws -> WLEDRealtimeState {
-        let original = try await read()
+        let original: WLEDRealtimeState
+        do {
+            original = try await read()
+        } catch let error as URLError where retryWakeTimeout && !allowTakeover && error.code == .timedOut {
+            // The first GET already waited for the wake probe timeout. Retry only
+            // this read once, before acquiring a lease or writing any state.
+            try Task.checkCancellation()
+            try checkCurrent()
+            original = try await read()
+        }
         try checkCurrent()
         guard original.wasLive else { return original }
         guard allowTakeover else { throw WLEDJSONError.alreadyLive }
@@ -292,10 +302,12 @@ public final class WLEDJSONClient: @unchecked Sendable {
     public func prepareRealtimeSnapshot(
         config: WLEDServerConfig,
         allowTakeover: Bool,
+        retryWakeTimeout: Bool = false,
         checkCurrent: () throws -> Void
     ) async throws -> WLEDRealtimeState {
         try await Self.prepareRealtimeSnapshot(
             allowTakeover: allowTakeover,
+            retryWakeTimeout: retryWakeTimeout,
             read: { try await self.readRealtimeState(config: config) },
             clear: { try await self.setState(Self.clearRealtimeModePayload(), config: config) },
             wait: { try await Task.sleep(nanoseconds: 750_000_000) },
@@ -428,6 +440,19 @@ public final class WLEDJSONClient: @unchecked Sendable {
         throw WLEDJSONError.ddpNotConfirmed
     }
 
+    // Subdivide only the first local wait. A missing frame costs the same 200 ms,
+    // and unconfirmed remote state still uses the regular HTTP retry interval.
+    @MainActor
+    static func waitForFirstFrame(
+        sentFrame: () -> DDPFirstFrameEvidence?,
+        sleep: (UInt64) async throws -> Void
+    ) async throws {
+        for _ in 0..<8 {
+            try await sleep(25_000_000)
+            if sentFrame() != nil { return }
+        }
+    }
+
     @MainActor
     func confirmDDPAndEnablePower(
         config: WLEDServerConfig,
@@ -435,12 +460,25 @@ public final class WLEDJSONClient: @unchecked Sendable {
         sentFrame: () -> DDPFirstFrameEvidence?,
         checkCurrent: () throws -> Void
     ) async throws {
+        var awaitingFirstFrame = true
         try await Self.confirmDDPAndEnablePower(
             allowPowerOn: allowPowerOn,
             sentFrame: sentFrame,
-            read: { try await self.readRealtimeState(config: config) },
+            read: {
+                awaitingFirstFrame = false
+                return try await self.readRealtimeState(config: config)
+            },
             powerOn: { try await self.setState(Self.confirmedDDPPowerPayload(), config: config) },
-            wait: { try await Task.sleep(nanoseconds: 200_000_000) },
+            wait: {
+                if awaitingFirstFrame {
+                    awaitingFirstFrame = false
+                    try await Self.waitForFirstFrame(sentFrame: sentFrame) {
+                        try await Task.sleep(nanoseconds: $0)
+                    }
+                } else {
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                }
+            },
             checkCurrent: checkCurrent
         )
     }
