@@ -22,11 +22,21 @@ struct EffectsView: View {
     @ObservedObject var selection: EffectsSelection
 
     var body: some View {
+        // Avoid the grouped form’s row management while scrolling.
+        // The effect browser only shows one bounded page of buttons at a time.
+        ScrollView {
+            controls
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var controls: some View {
         let devices = controller.config.instances.filter { $0.backendKind == .wled }
-        Form {
+        return VStack(alignment: .leading, spacing: 30) {
             if let device = devices.first(where: { $0.id == selection.id }) ?? devices.first {
                 let state = controller.state(for: device.id)
-                Section {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         if devices.count > 1 {
                             Picker("灯带", selection: Binding(get: { device.id }, set: { selection.id = $0 })) {
@@ -48,6 +58,7 @@ struct EffectsView: View {
                     }
                     if let error = state.lastError { Text(error).foregroundStyle(.red) }
                 }
+                .effectPanel()
                 if let info = state.wledInfo, !info.effects.isEmpty {
                     WLEDEffectSection(info: info, selectedEffect: controller.manualSelection(for: device)?.effect) { effect in
                         Task { await controller.triggerWLEDEffect(id: device.id, effectID: effect) }
@@ -61,7 +72,13 @@ struct EffectsView: View {
                 Text("请先添加 WLED 灯带。")
             }
         }
-        .formStyle(.grouped)
+    }
+}
+
+extension View {
+    func effectPanel() -> some View {
+        padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
