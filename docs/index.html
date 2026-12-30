@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#06070b">
+  <title>WGlow · 让灯光跟随画面 | Mac 屏幕氛围灯</title>
+  <meta name="description" content="WGlow 是一款原生 macOS 菜单栏应用，实时同步屏幕色彩与氛围灯。支持直连 WLED 和 Hyperion.ng，可自定义灯带布局、调色与黑边检测。">
+  <link rel="canonical" href="https://htx996.github.io/WGlow/">
+  <meta property="og:title" content="WGlow · 让灯光跟随画面">
+  <meta property="og:description" content="在 Mac 上将屏幕色彩实时同步到氛围灯，支持 WLED 和 Hyperion.ng。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://htx996.github.io/WGlow/">
+  <meta property="og:image" content="https://htx996.github.io/WGlow/assets/ambient.webp">
+  <meta property="og:image:alt" content="显示器背后的蓝紫色与暖橙色灯光，和屏幕上的高山日落相呼应">
+  <link rel="icon" type="image/png" href="assets/wglow.png">
+  <link rel="apple-touch-icon" href="assets/wglow.png">
+  <script>
+    // Use local wall time, including after sleep or a time-zone change.
+    (() => {
+      const themeColor = document.querySelector('meta[name="theme-color"]');
+      let timer;
+      function updateTheme() {
+        clearTimeout(timer);
+        const now = new Date();
+        const hour = now.getHours();
+        const day = hour >= 6 && hour < 18;
+        document.documentElement.dataset.theme = day ? 'light' : 'dark';
+        themeColor.content = day ? '#fafafa' : '#06070b';
+        const next = new Date(now);
+        next.setHours(hour < 6 ? 6 : day ? 18 : 30, 0, 0, 0);
+        timer = setTimeout(updateTheme, next - now);
+      }
+      updateTheme();
+      window.addEventListener('pageshow', updateTheme);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) updateTheme();
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6 18 18M6 18 18 6"/></symbol>
+    <symbol id="github" viewBox="0 0 16 16"><path stroke="none" fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.23.49-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.81.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.67.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.88.31-1.59.82-2.15-.08-.2-.35-1.02.08-2.13 0 0 .67-.22 2.2.82a7.65 7.65 0 0 1 4.01 0c1.53-1.04 2.2-.82 2.2-.82.43 1.11.16 1.93.08 2.13.51.56.82 1.27.82 2.15 0 3.08-1.87 3.75-3.66 3.95.29.25.54.74.54 1.49l-.01 2.31c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></symbol>
+    <symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M17.1.6c.12 1.37-.51 2.74-1.3 3.69-.85 1.02-2.2 1.77-3.55 1.65-.17-1.27.49-2.69 1.26-3.56.86-1 2.33-1.75 3.59-1.78Zm4.06 7.87c-.15.09-2.77 1.6-2.73 4.73.03 3.74 3.29 4.98 3.33 5-.03.09-.52 1.78-1.72 3.5-1.04 1.49-2.13 2.95-3.82 2.98-1.63.03-2.16-.98-4.04-.98-1.89 0-2.48.95-4.04 1.01-1.62.06-2.86-1.6-3.91-3.09C2.1 18.55.48 12.94 2.65 9.14c1.08-1.89 3.01-3.09 5.12-3.12 1.6-.03 3.11 1.07 4.08 1.07.98 0 2.81-1.32 4.72-1.13.8.03 3.06.32 4.59 2.51Z" transform="translate(1 .1) scale(.94)"/></symbol>
+  </svg>
+  <div class="shell">
+    <header>
+      <a class="brand" href="./"><img src="assets/wglow.png" width="48" height="48" alt="">WGlow</a>
+      <nav aria-label="主要导航">
+        <a href="#screen" data-feature="screen">功能介绍</a>
+        <a href="#guide" data-panel="guide">安装指南</a>
+        <a href="#faq" data-panel="faq">常见问题</a>
+        <a class="github" href="https://github.com/htx996/WGlow" aria-label="WGlow GitHub 仓库">
+          <svg aria-hidden="true"><use href="#github"/></svg><span>GitHub</span><svg class="out" aria-hidden="true"><use href="#arrow"/></svg>
+        </a>
+      </nav>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="headline">
+        <div class="intro">
+          <h1 id="headline">让灯光<br><span>跟随画面</span></h1>
+          <p class="description">WGlow 在 Mac 菜单栏运行，把屏幕边缘的颜色实时同步到灯带。支持 WLED 和 Hyperion.ng。</p>
+          <div class="actions">
+            <a class="download" aria-describedby="signing" href="https://github.com/htx996/WGlow/releases/download/v0.1.34/WGlow-0.1.34-arm64.dmg">
+              <svg aria-hidden="true"><use href="#apple"/></svg>下载 macOS 版
+            </a>
+            <a class="guide" href="#guide" data-panel="guide">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6c-2.5-2-6.5-2.5-10-1v14c3.5-1.5 7.5-1 10 1 2.5-2 6.5-2.5 10-1V5c-3.5-1.5-7.5-1-10 1v14"/></svg>安装指南
+            </a>
+          </div>
+          <p class="requirements"><a href="https://github.com/htx996/WGlow/releases/tag/v0.1.34" aria-label="v0.1.34 版本说明">v0.1.34</a><span>macOS 14.0+</span><span>Apple Silicon</span></p>
+          <p class="signing" id="signing">此版本未经 Apple 公证，首次打开时可能被系统拦截。</p>
+        </div>
+        <div class="stage" role="img" aria-label="显示器后的灯光与屏幕上雪山湖景的颜色相呼应"></div>
+      </section>
+      <section class="features" aria-label="主要功能">
+        <a href="#screen" data-feature="screen">
+          <svg viewBox="0 0 72 56" aria-hidden="true"><rect x="14" y="10" width="44" height="31" rx="4"/><path d="M36 41v7m-8 0h16M6 25H1m7-10-4-3m4 23-4 3m62-13h5m-7-10 4-3m-4 23 4 3"/></svg>
+          <span><strong>实时取色</strong>识别视频黑边，跟随画面变化同步灯光。</span>
+        </a>
+        <a href="#layout" data-feature="layout">
+          <svg viewBox="0 0 72 56" aria-hidden="true"><rect x="7" y="24" width="58" height="21" rx="10.5"/><path d="M36 12V4M21 15l-5-6m35 6 5-6"/><g fill="currentColor" stroke="none"><circle cx="21" cy="34.5" r="3.1"/><circle cx="36" cy="34.5" r="3.1"/><circle cx="51" cy="34.5" r="3.1"/></g></svg>
+          <span><strong>灵活布局</strong>按实际走线设置四边灯珠、起点与方向。</span>
+        </a>
+        <a href="#color" data-feature="color">
+          <svg viewBox="0 0 72 56" aria-hidden="true"><path d="M10 10h28m11 0h13M10 28h10m11 0h31M10 46h33m11 0h8"/><circle cx="43.5" cy="10" r="5.5"/><circle cx="25.5" cy="28" r="5.5"/><circle cx="48.5" cy="46" r="5.5"/></svg>
+          <span><strong>精细调色</strong>自定义亮度、饱和度、白平衡与平滑过渡。</span>
+        </a>
+      </section>
+    </main>
+    <footer><span>WGlow</span><a href="#privacy" data-panel="privacy">隐私说明</a><a href="https://github.com/htx996/WGlow/issues">反馈问题</a></footer>
+  </div>
+
+  <section class="panel" tabindex="-1" id="features" aria-labelledby="featureHeading">
+    <div class="bar"><h2 id="featureHeading">功能介绍</h2><button class="close" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <div class="options" role="group" aria-label="选择功能">
+      <button data-feature="screen">实时取色</button><button data-feature="layout">灵活布局</button><button data-feature="color">精细调色</button>
+    </div>
+    <div aria-live="polite">
+      <figure id="screen" tabindex="-1">
+        <h3>实时取色</h3>
+        <p>选择要同步的显示器，设置分辨率和帧率。看宽银幕电影时，自动黑边检测让灯光跟随有效画面。</p>
+        <img src="assets/screen.webp" loading="lazy" alt="WGlow 屏幕采集与画面范围设置" width="1480" height="1018">
+      </figure>
+      <figure id="layout" tabindex="-1">
+        <h3>灵活布局</h3>
+        <p>直连 WLED 时，按四边实际灯珠数量设置布局。点选示意图标记第一颗灯珠，再用四边分色定位核对方向。</p>
+        <img src="assets/layout.webp" loading="lazy" alt="WGlow 四边灯珠排列和起点设置" width="1480" height="1230">
+      </figure>
+      <figure id="color" tabindex="-1">
+        <h3>精细调色</h3>
+        <p>直连 WLED 时，可按房间光线调整亮度、饱和度与白平衡。开启平滑过渡可减缓灯光突变，也可以导入 3D LUT 校色。</p>
+        <img src="assets/color.webp" loading="lazy" alt="WGlow 灯光色彩与平滑过渡设置" width="1480" height="854">
+      </figure>
+    </div>
+  </section>
+  <section class="panel" tabindex="-1" id="guide" aria-labelledby="guideHeading">
+    <div class="bar"><h2 id="guideHeading">安装指南</h2><button class="close" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <h3>1. 安装 WGlow</h3>
+    <p>需要搭载 Apple Silicon 的 Mac 和 macOS 14.0 或更高版本。升级前请先退出旧版。打开 DMG，将 WGlow 拖入「应用程序」。</p>
+    <img class="installer" src="assets/installer.webp" alt="将 WGlow 拖入 Applications 文件夹" loading="lazy">
+    <p>本版为本地临时签名，未经 Apple 公证。系统可能阻止首次启动，请核对<a href="https://github.com/htx996/WGlow/releases/tag/v0.1.34">发布来源与校验值</a>。</p>
+    <h3>2. 连接设备</h3>
+    <p>让 Mac 和灯带连接到同一局域网，允许 WGlow 访问本地网络。打开「设备」扫描 WLED 或手动输入地址。使用 Hyperion.ng 时，填写服务器地址和端口。</p>
+    <h3>3. 开始同步</h3>
+    <p>在系统设置中允许 WGlow 录制屏幕，按提示重新打开应用。直连灯带时，请在「布局」核对灯珠数量和方向。回到「设备」点击「开始同步」，之后可从菜单栏的 W 图标控制灯光。</p>
+  </section>
+  <section class="panel" tabindex="-1" id="faq" aria-labelledby="faqHeading">
+    <div class="bar"><h2 id="faqHeading">常见问题</h2><button class="close" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <details open><summary>支持哪些 Mac 和灯带？</summary><p>当前安装包适用于 macOS 14.0 及以上的 Apple Silicon Mac。你可以直连运行 WLED 的控制器，或通过 Hyperion.ng 服务器控制它支持的灯光设备。</p></details>
+    <details><summary>为什么需要屏幕录制权限？</summary><p>WGlow 需要读取所选屏幕的颜色。请在「系统设置 → 隐私与安全性」中允许 WGlow 录制屏幕，按提示重新打开应用。</p></details>
+    <details><summary>能打开应用，但灯带没有反应？</summary><p>先确认已在「设备」中启用灯带并开始同步。检查 Mac 与控制器是否在同一网络、设备地址是否正确，以及其他应用是否正在控制灯带。解锁后请等待网络重新连通。</p></details>
+    <details><summary>颜色位置不对，或上下灯带偏暗？</summary><p>直连时，可用「布局 → 四边分色定位」检查灯带方向和起点。若只在宽银幕影片中出现，请在「屏幕」中开启自动检测黑边。</p></details>
+    <details><summary>如何更新和备份？</summary><p>打开「设置 → 关于」检查更新，或查看 <a href="https://github.com/htx996/WGlow/releases">所有版本</a>。升级前可在「通用」导出配置，备份可能含有访问令牌，请妥善保管。</p></details>
+  </section>
+  <section class="panel" tabindex="-1" id="privacy" aria-labelledby="privacyHeading">
+    <div class="bar"><h2 id="privacyHeading">隐私说明</h2><button class="close" aria-label="关闭"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <h3>屏幕与输入</h3><p>同步时，WGlow 读取所选屏幕的画面，不保存截图或录像。判断唤醒状态时只统计键盘和鼠标事件次数，不读取输入内容。</p>
+    <h3>设备与网络</h3><p>直连灯带时，WGlow 在本机取色，向设备发送颜色数据和控制指令。使用 Hyperion 时，缩小的屏幕画面会发送到指定服务器。请只连接可信的网络和服务器。</p>
+    <h3>本地存储与导出</h3><p>设置和设备恢复记录保存在本机，诊断报告不会自动上传。导出的配置可能包含设备地址和明文访问令牌，分享前请移除。</p>
+    <h3>网站与更新</h3><p>此网站托管在 GitHub Pages，没有添加访问统计或广告脚本。应用只在你点击「检查更新」时向 GitHub 查询正式版。GitHub 会收到你的 IP 地址和应用版本，不会收到屏幕画面或设备配置。</p>
+  </section>
+</body>
+</html>
