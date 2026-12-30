@@ -3,65 +3,12 @@ import AppKit
 import UniformTypeIdentifiers
 import HyperionCore
 
-private struct SettingsFormHeight: ViewModifier {
-    let tab: Int
-    let report: (CGFloat) -> Void
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(macOS 15, *) {
-            content.onScrollGeometryChange(for: CGFloat.self) { geometry in
-                ceil(geometry.contentSize.height)
-            } action: { _, value in
-                if value > 0 { report(value) }
-            }
-        } else {
-            // macOS 14 has no scroll geometry callback. Keep longer forms scrollable.
-            content.onChange(of: tab, initial: true) { _, page in
-                switch page {
-                case 4: report(WindowLayout.generalHeight - 52)
-                case 5: report(360)
-                default: report(WindowLayout.settingsHeightLimit)
-                }
-            }
-        }
-    }
-}
-
 struct SettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var controller: AppController
 
     var onDiagnostics: () -> Void = {}
     var onEffects: (UUID) -> Void = { _ in }
-    var onContentHeight: (CGFloat) -> Void = { _ in }
-    // Geometry is an input to AppKit, not to the form. Publishing intermediate
-    // measurements would rebuild all controls during a tab or disclosure change.
-    @MainActor private final class PageSize: ObservableObject {
-        private var form: CGFloat = 0
-        private var footer: CGFloat = 0
-        private var pending: Task<Void, Never>?
-
-        func update(form: CGFloat? = nil, footer: CGFloat? = nil, report: @escaping (CGFloat) -> Void) {
-            let previous = self.form + self.footer
-            if let form { self.form = form }
-            if let footer { self.footer = footer }
-            let total = self.form + self.footer
-            guard self.form > 0, total != previous else { return }
-            pending?.cancel()
-            pending = Task {
-                // Coalesce the successive row estimates of a grouped form.
-                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
-                report(total)
-            }
-        }
-
-        func reset() {
-            pending?.cancel()
-            form = 0
-            footer = 0
-        }
-    }
-    @StateObject private var size = PageSize()
 
     private struct TabItem: Identifiable {
         let id: Int
@@ -94,8 +41,6 @@ struct SettingsView: View {
             : 0
 
         VStack(spacing: 0) {
-            // Replace the form once. Fading both grouped forms during a window
-            // resize forces AppKit to lay out every row on every animation frame.
             Group {
                 if activeTab == 5 {
                     AboutView()
@@ -111,11 +56,6 @@ struct SettingsView: View {
                     welcomeForm
                 }
             }
-            .modifier(SettingsFormHeight(tab: activeTab) { height in
-                let selected = controller.selectedSettingsTab
-                guard activeTab == selected || (activeTab == 0 && !availableTabs.contains(where: { $0.id == selected })) else { return }
-                size.update(form: height, report: onContentHeight)
-            })
             .animation(nil, value: activeTab)
             .id(controller.selectedInstance?.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -125,11 +65,7 @@ struct SettingsView: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                size.update(footer: height, report: onContentHeight)
-            }
         }
-        .onDisappear { size.reset() }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("设置分类", selection: Binding(
@@ -656,10 +592,12 @@ struct SettingsView: View {
                 ) { newBaseIndex in
                     binding.wrappedValue.startOffset = newBaseIndex
                 }
-                .frame(height: 172)
+                // Allow a larger diagram when the user enlarges the window.
+                .containerRelativeFrame(.vertical) { height, _ in
+                    min(172, max(132, (height * 0.265).rounded()))
+                }
                 .help("点按灯珠设置起始位置")
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
 
                 if !isCornerWizard {
                     startPositionRow(binding, start: positions.first)
@@ -719,29 +657,27 @@ struct SettingsView: View {
                     edgeCount(.right, color: .green, layout: binding)
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 4)
                 DisclosureGroup("取色深度") {
                     sliderRow("上、下边缘", value: $controller.config.instances[index].wled.layout.hDepthRatio, range: 0.02...0.30, format: "%.2f")
                     sliderRow("左、右边缘", value: $controller.config.instances[index].wled.layout.vDepthRatio, range: 0.02...0.30, format: "%.2f")
                 }
-            }
-
-            DisclosureGroup("硬件灯珠数与屏蔽范围") {
-                HStack(spacing: 12) {
-                    labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount, maxValue: 16384)
-                    labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart, maxValue: 16384)
-                    labeledNumberField("黑名单数量", value: $controller.config.instances[index].wled.layout.blacklistCount, maxValue: 16384)
-                }
-                if layout.leadingBlacklistCount > 0 {
-                    HStack(spacing: 8) {
-                        Text("前置屏蔽（向导记录）：0..\(layout.leadingBlacklistCount - 1)（共 \(layout.leadingBlacklistCount) 颗）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("清除") {
-                            controller.config.instances[index].wled.layout.leadingBlacklistCount = 0
+                DisclosureGroup("硬件灯珠数与屏蔽范围") {
+                    HStack(spacing: 12) {
+                        labeledNumberField("硬件总数", value: $controller.config.instances[index].wled.layout.hardwareLEDCount, maxValue: 16384)
+                        labeledNumberField("黑名单起始", value: $controller.config.instances[index].wled.layout.blacklistStart, maxValue: 16384)
+                        labeledNumberField("黑名单数量", value: $controller.config.instances[index].wled.layout.blacklistCount, maxValue: 16384)
+                    }
+                    if layout.leadingBlacklistCount > 0 {
+                        HStack(spacing: 8) {
+                            Text("前置屏蔽（向导记录）：0..\(layout.leadingBlacklistCount - 1)（共 \(layout.leadingBlacklistCount) 颗）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清除") {
+                                controller.config.instances[index].wled.layout.leadingBlacklistCount = 0
+                            }
+                            .controlSize(.mini)
                         }
-                        .controlSize(.mini)
                     }
                 }
             }

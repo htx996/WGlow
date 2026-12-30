@@ -433,18 +433,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         let root = SettingsView(controller: controller,
             onDiagnostics: { [weak self] in self?.openDiagnostics() },
-            onEffects: { [weak self] id in self?.openEffects(id) },
-            onContentHeight: { [weak self] height in self?.fitSettingsWindow(contentHeight: height) })
+            onEffects: { [weak self] id in self?.openEffects(id) })
             .frame(minWidth: 640, minHeight: 360)
         // Reuse the settings view across open/close without invalidating its
         // entire environment whenever AppKit changes the occlusion state.
         let hosting = NSHostingController(rootView: root)
-        // AppKit sizes this window from the measured form. Give the hosting
-        // view the intended width before it builds the grouped form.
+        // Tab changes must not resize the window to the form's ideal height.
         hosting.sizingOptions = []
-        let initial: CGFloat? = controller.selectedSettingsTab == 4 ? WindowLayout.generalHeight : nil
         let frame = (statusItem?.button?.window?.screen ?? NSScreen.main).map {
-            WindowLayout.settingsFrame(visible: $0.visibleFrame, preferredHeight: initial)
+            WindowLayout.settingsFrame(visible: $0.visibleFrame)
         }
         if let frame { hosting.view.setFrameSize(frame.size) }
         let win = NSWindow(contentViewController: hosting)
@@ -457,22 +454,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.isReleasedWhenClosed = false
         win.delegate = self
         settingsWindow = win
+        win.setFrameAutosaveName("WGlowSettings")
+        fitSettingsWindow()
 
         win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func fitSettingsWindow(contentHeight: CGFloat? = nil) {
+    private func fitSettingsWindow() {
         guard let win = settingsWindow, !win.styleMask.contains(.fullScreen),
               let screen = win.screen ?? NSScreen.main else { return }
         guard !win.inLiveResize else { return }
-        let chrome = win.frame.height - win.contentLayoutRect.height
-        let preferred = contentHeight.map { max(360, $0) + chrome }
-        let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame,
-                                               preferredHeight: preferred)
+        let frame = WindowLayout.settingsFrame(visible: screen.visibleFrame, current: win.frame)
         guard frame != win.frame else { return }
-        // The form has already measured the final height. Apply it in one layout pass.
         win.setFrame(frame, display: true)
     }
 
