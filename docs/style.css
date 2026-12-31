@@ -47,7 +47,7 @@ button {background:none;padding:0;border:0;cursor:pointer}
 svg {width:1.2em;height:1.2em;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .symbols {position:absolute;width:0;height:0;overflow:hidden}
 a,button,summary {transition:color .18s ease,background-color .18s ease,transform .18s ease}
-:focus-visible {outline:3px solid var(--blue);outline-offset:5px;border-radius:5px}
+:where(a,button,summary,.panel-body,section.panel):focus-visible {outline:3px solid var(--blue);outline-offset:5px;border-radius:5px}
 .shell {margin:auto;padding-inline:var(--gutter);isolation:isolate;overflow:clip;min-height:100svh;display:flex;flex-direction:column}
 header,nav,.brand,.github,.actions,.actions>*,.requirements,.features a,footer,.bar,.close {display:flex;align-items:center}
 header {height:clamp(74px,6.35vw,102px);justify-content:space-between;z-index:1}
@@ -113,9 +113,21 @@ dialog::backdrop {background:var(--shade);backdrop-filter:blur(10px)}
 .panel-body {padding:8px var(--pad) var(--pad);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scroll-padding-block:10px}
 .panel-body:focus-visible {outline-offset:-3px}
 h2 {font-size:24px}
-.close {appearance:none;width:44px;height:44px;margin:-5px;justify-content:center}
+.close {position:relative;appearance:none;width:44px;height:44px;margin:-5px;justify-content:center}
 .close svg {width:22px;height:22px}
-.close:focus-visible {outline-offset:-4px}
+dialog.panel:focus,dialog .bar h2:focus,.close:focus {outline:none}
+.close:focus-visible {color:var(--blue)}
+.close:focus-visible::after {
+  content:"";
+  position:absolute;
+  bottom:6px;
+  width:22px;
+  height:2px;
+  background:currentColor;
+}
+@media (forced-colors:active) {
+  .close:focus-visible::after {forced-color-adjust:none;background:Highlight}
+}
 #features {width:min(500px,92vw)}
 #features .bar {padding-bottom:10px}
 #features .panel-body {padding-top:0}

@@ -12,6 +12,10 @@ if (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype.show
     dialog.append(section.querySelector('.bar'), body);
     body.append(...section.childNodes);
     section.replaceWith(dialog);
+    // Start at the heading so the close button is the first Tab stop.
+    const heading = dialog.querySelector('h2');
+    heading.tabIndex = -1;
+    heading.autofocus = true;
     dialog.querySelector('.close').addEventListener('click', () => dialog.close());
     dialog.addEventListener('click', event => {
       if (event.target !== dialog) return;
