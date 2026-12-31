@@ -26,24 +26,20 @@ if (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype.show
     const target = document.getElementById(id);
     const dialog = target?.closest('dialog');
     if (!dialog) return;
-    if (dialog.id === 'features') {
-      const feature = target === dialog ? 'screen' : id;
-      for (const option of dialog.querySelectorAll('[data-feature]')) {
-        option.setAttribute('aria-pressed', String(option.dataset.feature === feature));
-      }
-      for (const figure of dialog.querySelectorAll('figure')) {
-        figure.hidden = figure.id !== feature;
-      }
-    }
     if (!dialog.open) dialog.showModal();
-    dialog.querySelector('.panel-body').scrollTop = 0;
+    const body = dialog.querySelector('.panel-body');
+    body.scrollTop = 0;
+    // Reveal a linked feature only when the list does not fit the viewport.
+    if (target !== dialog && target.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom) {
+      body.scrollTop = target.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    }
   }
 
-  for (const control of document.querySelectorAll('[data-panel], [data-feature]')) {
+  for (const control of document.querySelectorAll('[data-panel]')) {
     control.addEventListener('click', event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      showPanel(control.dataset.feature || control.dataset.panel);
+      showPanel(control.dataset.panel);
     });
   }
   if (location.hash) showPanel(location.hash.slice(1));

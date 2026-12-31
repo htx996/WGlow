@@ -10,8 +10,9 @@
   --panel: #17181f;
   --button: #ffffff12;
   --hover: #ffffff25;
-  --tabs: #090a10;
-  --selected: #383a47;
+  --screen-icon: #70ccff;
+  --layout-icon: #c3a1f9;
+  --color-icon: #ff97ab;
   --download-hover: #ebedff;
   --shade: #03040acc;
   --scene: url("assets/ambient.webp");
@@ -33,14 +34,15 @@
   --panel: white;
   --button: #1114270c;
   --hover: #11142715;
-  --tabs: #ebedf1;
-  --selected: white;
+  --screen-icon: #1277b5;
+  --layout-icon: #7852c0;
+  --color-icon: #bb4b61;
   --download-hover: #373a43;
   --shade: #161c304a;
   --scene: url("assets/day.webp");
 }
 * {box-sizing:border-box}
-body,h1,h2,h3,p,figure {margin:0}
+body,h1,h2,h3,p {margin:0}
 body {overflow-x:clip}
 a,button {color:inherit;font:inherit;text-decoration:none;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 button {background:none;padding:0;border:0;cursor:pointer}
@@ -49,7 +51,7 @@ svg {width:1.2em;height:1.2em;flex:none;fill:none;stroke:currentColor;stroke-wid
 a,button,summary {transition:color .18s ease,background-color .18s ease,transform .18s ease}
 :focus-visible {outline:3px solid var(--blue);outline-offset:5px;border-radius:5px}
 .shell {margin:auto;padding-inline:var(--gutter);isolation:isolate;overflow:clip;min-height:100svh;display:flex;flex-direction:column}
-header,nav,.brand,.github,.actions,.actions>*,.requirements,.features a,footer,.bar,.close,.options {display:flex;align-items:center}
+header,nav,.brand,.github,.actions,.actions>*,.requirements,.features a,footer,.bar,.close {display:flex;align-items:center}
 header {height:clamp(74px,6.35vw,102px);justify-content:space-between;z-index:1}
 .brand {gap:.35em;font-size:clamp(24px,2.08vw,32px);font-weight:700;letter-spacing:-.04em}
 .brand img {width:1.7em;height:1.7em;margin-left:-.16em}
@@ -102,8 +104,7 @@ footer {font-size:clamp(14px,1vw,16px);gap:2.1em;color:var(--muted);padding-bloc
 footer span {color:var(--text);font-weight:600;margin-right:auto;font-size:1.08em}
 /* The same sections remain readable when native dialogs or site.js are unavailable. */
 section.panel {width:min(92%,680px);margin:40px auto;padding-block:10px;scroll-margin-top:16px}
-section.panel :is(.options,.close), dialog figure h3 {display:none}
-section.panel figure {padding-block:12px}
+section.panel .close {display:none}
 section.panel .bar {background:none}
 body:has(dialog[open]) {overflow:hidden}
 dialog {--pad:clamp(20px,3vw,34px);width:min(610px,93vw);padding:0;overflow:hidden;max-height:88svh;border:1px solid var(--line);border-radius:24px;background:var(--panel);box-shadow:0 26px 90px #0003;color:var(--text);overscroll-behavior:contain;scrollbar-width:thin}
@@ -115,12 +116,19 @@ dialog::backdrop {background:var(--shade);backdrop-filter:blur(10px)}
 .panel-body:focus-visible {outline-offset:-3px}
 h2 {font-size:24px}
 .close {border-radius:50%;width:34px;height:34px;background:var(--button);justify-content:center}
-#features {width:min(730px,93vw)}
-.options {gap:4px;padding:4px;border-radius:14px;background:var(--tabs)}
-.options button {flex:1;padding:8px 2px;font-size:15px;border-radius:11px;color:var(--body)}
-.options [aria-pressed=true] {background:var(--selected);box-shadow:0 1px 4px #0002;color:var(--text)}
-figure {text-align:center}
-figure p {margin:18px 0;text-align:left}
+#features {width:min(500px,92vw)}
+#features .bar {padding-bottom:10px}
+#features .panel-body {padding-top:0}
+#features article {display:grid;grid-template-columns:36px 1fr;gap:15px;padding:18px 0}
+#features article+article {border-top:1px solid var(--line)}
+#features article:last-of-type {padding-bottom:4px}
+#features article svg {width:36px;height:28px;stroke-width:3;margin-top:1px}
+#screen svg {color:var(--screen-icon)}
+#layout svg {color:var(--layout-icon)}
+#color svg {color:var(--color-icon)}
+#features h3 {margin:0 0 5px}
+#features article p {line-height:1.62;text-wrap:balance}
+#features .note {font-size:13px;color:var(--muted);margin-top:16px}
 .panel img {display:block;margin:auto;max-width:100%;width:auto;height:auto;max-height:51svh}
 .installer {margin:18px auto;max-width:min(95%,380px);border-radius:13px}
 .panel p {color:var(--body);line-height:1.7;font-size:15px}
@@ -137,7 +145,7 @@ details p {margin-bottom:19px}
   nav a:hover,.guide:hover,footer a:hover,.requirements a:hover,summary:hover {color:var(--blue)}
   .download:hover {transform:translateY(-2px);background:var(--download-hover)}
   .features a:hover svg {transform:scale(1.04);color:var(--blue)}
-  .close:hover,.options button:hover {background:var(--hover)}
+  .close:hover {background:var(--hover)}
 }
 @media (min-width:1550px) {
   .features {margin-top:16px}
@@ -189,7 +197,6 @@ details p {margin-bottom:19px}
   .features span {font-size:14px}
   footer {font-size:13px;gap:22px}
   dialog {border-radius:19px}
-  .options button {font-size:14px}
 }
 @media (max-width:370px) {
   .brand {font-size:19px}
