@@ -48,3 +48,69 @@ if (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype.show
   }
   if (location.hash) showPanel(location.hash.slice(1));
 }
+
+// Use the media element's native clock. Do not decode frames behind a dialog or off screen.
+{
+  const video = document.querySelector('.stage video');
+  const toggle = document.querySelector('.motion');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const light = matchMedia('(prefers-color-scheme: light)');
+  let requested = !reduceMotion.matches;
+  let manualPause = false;
+  let visible = false;
+  let generation = 0;
+  video.muted = true;
+  toggle.hidden = false;
+
+  function render() {
+    toggle.classList.toggle('playing', !video.paused);
+    toggle.setAttribute('aria-label', video.paused ? '播放演示动画' : '暂停演示动画');
+  }
+
+  async function update() {
+    const token = ++generation;
+    if (!requested || !visible || document.hidden || document.querySelector('dialog[open]')) {
+      video.pause();
+      return;
+    }
+    try {
+      if (!video.hasAttribute('src')) video.src = light.matches ? 'assets/day.mp4' : 'assets/night.mp4';
+      await video.play();
+    } catch {
+      if (token === generation) render();
+    }
+  }
+
+  video.addEventListener('playing', () => {
+    video.parentElement.classList.add('ready');
+    render();
+  });
+  light.addEventListener('change', () => {
+    video.parentElement.classList.remove('ready');
+    video.removeAttribute('src');
+    video.load();
+    update();
+  });
+  video.addEventListener('pause', render);
+  video.addEventListener('error', () => {
+    video.parentElement.classList.remove('ready');
+    toggle.hidden = true;
+  });
+  toggle.addEventListener('click', () => {
+    manualPause = !video.paused;
+    requested = !manualPause;
+    update();
+  });
+  reduceMotion.addEventListener('change', () => {
+    requested = !manualPause && !reduceMotion.matches;
+    update();
+  });
+  document.addEventListener('visibilitychange', update);
+  window.addEventListener('pageshow', update);
+  const panels = new MutationObserver(update);
+  document.querySelectorAll('dialog').forEach(d => panels.observe(d, {attributes:true, attributeFilter:['open']}));
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    update();
+  }).observe(video);
+}
