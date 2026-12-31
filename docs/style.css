@@ -5,6 +5,7 @@
   --muted: #afb1be;
   --blue: #6dccff;
   --text: #f9f9fc;
+  --headline-gradient: linear-gradient(105deg, #5adaff 4%, #89abff 29%, #d3a2ff 49%, #ff92cb 67%, #ffac71 99%);
   --body: #d1d2da;
   --panel: #17181f;
   --button: #ffffff12;
@@ -24,6 +25,7 @@
   color-scheme: light;
   --bg: #fafafa;
   --text: #191a1e;
+  --headline-gradient: linear-gradient(105deg, #006392 4%, #3257c6 29%, #7b43bb 49%, #b52778 67%, #ba4b14 99%);
   --body: #383b43;
   --muted: #565b65;
   --line: #14162326;
@@ -61,6 +63,17 @@ main {flex:1;display:flex;flex-direction:column}
 .intro {position:relative;z-index:1;width:39%}
 h1 {font-size:clamp(54px,5.65vw,86px);font-weight:680;line-height:1.21;letter-spacing:-.055em;margin-left:-.035em}
 h1 span {display:inline-block;white-space:nowrap}
+@supports (background-clip: text) or (-webkit-background-clip: text) {
+  @media screen and (forced-colors: none) {
+    #headline span {
+      padding-right: .06em;
+      background-image: var(--headline-gradient);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+  }
+}
 .description {font-size:clamp(17px,1.34vw,20px);margin-top:clamp(13px,1.4vw,23px);max-width:20em;line-height:1.65;letter-spacing:.01em;color:var(--body);text-wrap:pretty}
 .actions {gap:clamp(20px,2.5vw,42px);margin-top:clamp(28px,2.85vw,47px);font-size:clamp(16px,1.32vw,20px);font-weight:600;white-space:nowrap}
 .actions>* {gap:.6em;justify-content:center;min-height:3.05em}
