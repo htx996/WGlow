@@ -8,8 +8,6 @@
   --headline-gradient: linear-gradient(105deg, #5adaff 4%, #89abff 29%, #d3a2ff 49%, #ff92cb 67%, #ffac71 99%);
   --body: #d1d2da;
   --panel: #17181f;
-  --button: #ffffff12;
-  --hover: #ffffff25;
   --screen-icon: #70ccff;
   --layout-icon: #c3a1f9;
   --color-icon: #ff97ab;
@@ -22,24 +20,24 @@
   font: 16px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC","Microsoft YaHei",sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-:root[data-theme="light"] {
-  color-scheme: light;
-  --bg: #fafafa;
-  --text: #191a1e;
-  --headline-gradient: linear-gradient(105deg, #006392 4%, #3257c6 29%, #7b43bb 49%, #b52778 67%, #ba4b14 99%);
-  --body: #383b43;
-  --muted: #565b65;
-  --line: #14162326;
-  --blue: #005db6;
-  --panel: white;
-  --button: #1114270c;
-  --hover: #11142715;
-  --screen-icon: #1277b5;
-  --layout-icon: #7852c0;
-  --color-icon: #bb4b61;
-  --download-hover: #373a43;
-  --shade: #161c304a;
-  --scene: url("assets/day.webp");
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #fafafa;
+    --text: #191a1e;
+    --headline-gradient: linear-gradient(105deg, #006392 4%, #3257c6 29%, #7b43bb 49%, #b52778 67%, #ba4b14 99%);
+    --body: #383b43;
+    --muted: #565b65;
+    --line: #14162326;
+    --blue: #005db6;
+    --panel: white;
+    --screen-icon: #1277b5;
+    --layout-icon: #7852c0;
+    --color-icon: #bb4b61;
+    --download-hover: #373a43;
+    --shade: #161c304a;
+    --scene: url("assets/day.webp");
+  }
 }
 * {box-sizing:border-box}
 body,h1,h2,h3,p {margin:0}
@@ -115,7 +113,9 @@ dialog::backdrop {background:var(--shade);backdrop-filter:blur(10px)}
 .panel-body {padding:8px var(--pad) var(--pad);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scroll-padding-block:10px}
 .panel-body:focus-visible {outline-offset:-3px}
 h2 {font-size:24px}
-.close {border-radius:50%;width:34px;height:34px;background:var(--button);justify-content:center}
+.close {appearance:none;width:44px;height:44px;margin:-5px;justify-content:center}
+.close svg {width:22px;height:22px}
+.close:focus-visible {outline-offset:-4px}
 #features {width:min(500px,92vw)}
 #features .bar {padding-bottom:10px}
 #features .panel-body {padding-top:0}
@@ -145,7 +145,7 @@ details p {margin-bottom:19px}
   nav a:hover,.guide:hover,footer a:hover,.requirements a:hover,summary:hover {color:var(--blue)}
   .download:hover {transform:translateY(-2px);background:var(--download-hover)}
   .features a:hover svg {transform:scale(1.04);color:var(--blue)}
-  .close:hover {background:var(--hover)}
+  .close:hover {color:var(--blue)}
 }
 @media (min-width:1550px) {
   .features {margin-top:16px}

@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#06070b">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#06070b">
   <title>WGlow · 让灯光跟随画面 | Mac 屏幕氛围灯</title>
   <meta name="description" content="WGlow 是一款原生 macOS 菜单栏应用，实时同步屏幕色彩与氛围灯。支持直连 WLED 和 Hyperion.ng，可自定义灯带布局、调色与黑边检测。">
   <link rel="canonical" href="https://htx996.github.io/WGlow/">
@@ -15,30 +17,7 @@
   <meta property="og:image:alt" content="显示器背后的蓝紫色与暖橙色灯光，和屏幕上的高山日落相呼应">
   <link rel="icon" type="image/png" href="assets/wglow.png">
   <link rel="apple-touch-icon" href="assets/wglow.png">
-  <script>
-    // Use local wall time, including after sleep or a time-zone change.
-    (() => {
-      const themeColor = document.querySelector('meta[name="theme-color"]');
-      let timer;
-      function updateTheme() {
-        clearTimeout(timer);
-        const now = new Date();
-        const hour = now.getHours();
-        const day = hour >= 6 && hour < 18;
-        document.documentElement.dataset.theme = day ? 'light' : 'dark';
-        themeColor.content = day ? '#fafafa' : '#06070b';
-        const next = new Date(now);
-        next.setHours(hour < 6 ? 6 : day ? 18 : 30, 0, 0, 0);
-        timer = setTimeout(updateTheme, next - now);
-      }
-      updateTheme();
-      window.addEventListener('pageshow', updateTheme);
-      document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) updateTheme();
-      });
-    })();
-  </script>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=system-theme">
   <script src="site.js" defer></script>
 </head>
 <body>
